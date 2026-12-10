@@ -296,6 +296,11 @@ func (s *Server) handleResourceList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	fields, err := fieldPickerFromQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	ctx, cancel := reqCtx(r)
 	defer cancel()
 
@@ -309,13 +314,18 @@ func (s *Server) handleResourceList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]any, 0, len(list.Items))
+	var picked []map[string]any
 	for i := range list.Items {
 		if v, perr := entry.project(&list.Items[i]); perr == nil {
 			out = append(out, v)
+			picked = append(picked, fields.pick(list.Items[i].Object))
 		}
 	}
 	if entry.enrich != nil {
 		entry.enrich(ctx, s, r.PathValue("ctx"), ns, out)
+	}
+	for i := range out {
+		out[i] = withFields(out[i], picked[i])
 	}
 	writeJSON(w, http.StatusOK, out)
 }

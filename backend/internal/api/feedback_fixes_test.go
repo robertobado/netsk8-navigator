@@ -228,7 +228,7 @@ func TestListNamespace_AllMeansEveryNamespace(t *testing.T) {
 			t.Errorf("listNamespace(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := withListQuery("/x", "all", "", ""); got != "/x" {
+	if got := withListQuery("/x", "all", "", "", nil); got != "/x" {
 		t.Errorf("namespace all should drop the filter, got %q", got)
 	}
 }

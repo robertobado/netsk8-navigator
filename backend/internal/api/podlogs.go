@@ -146,6 +146,75 @@ func (s *Server) fetchBoundedLogs(ctx context.Context, q logQuery) (string, erro
 	return mergeStampedLines(lines, notes), nil
 }
 
+// logMatchCount is one container's row in a countPerPod answer.
+type logMatchCount struct {
+	Pod       string `json:"pod"`
+	Container string `json:"container"`
+	Matches   int    `json:"matches"`
+	LinesRead int    `json:"linesRead"`
+	Error     string `json:"error,omitempty"`
+}
+
+type logMatchCounts struct {
+	Total int             `json:"total"`
+	Pods  []logMatchCount `json:"pods"`
+	Notes []string        `json:"notes,omitempty"`
+}
+
+// countLogMatches answers "how many lines match, per pod": every container of
+// q is read on its own and grep / grepV run over the message alone — not the
+// timestamp, and not a [pod/container] prefix — so a pattern like \b401\b
+// can't hit a pod-name hash or a fractional second. Containers with no match
+// are listed too (0 is often the answer that matters), busiest first.
+// Without tailLines the window is the per-container maximum, since a count
+// over the default 200 lines would quietly undercount.
+func (s *Server) countLogMatches(ctx context.Context, q logQuery, f outputFilter) (logMatchCounts, error) {
+	var res logMatchCounts
+	client, err := s.mgr.ClientFor(q.Context)
+	if err != nil {
+		return res, err
+	}
+	if q.TailLines <= 0 {
+		q.TailLines = 2000
+	}
+	opts, err := q.options()
+	if err != nil {
+		return res, err
+	}
+	targets, err := resolveLogTargets(ctx, client, q)
+	if err != nil {
+		return res, err
+	}
+	if len(targets) > maxLogStreams {
+		res.Notes = append(res.Notes, fmt.Sprintf("%d containers match; counted the first %d — narrow with kind/name/container", len(targets), maxLogStreams))
+		targets = targets[:maxLogStreams]
+	}
+	match := outputFilter{Grep: f.Grep, GrepV: f.GrepV, IgnoreCase: f.IgnoreCase}
+	for _, t := range targets {
+		row := logMatchCount{Pod: t.pod, Container: t.container}
+		text, err := readContainerLogs(ctx, client, q.Namespace, t, opts)
+		if err != nil {
+			row.Error = err.Error()
+			res.Pods = append(res.Pods, row)
+			continue
+		}
+		lines := strings.Split(strings.TrimRight(stripLogTimestamps(text), "\n"), "\n")
+		if len(lines) == 1 && lines[0] == "" {
+			lines = nil
+		}
+		row.LinesRead = len(lines)
+		kept, err := grepSteps(lines, match)
+		if err != nil {
+			return res, err
+		}
+		row.Matches = len(kept)
+		res.Total += row.Matches
+		res.Pods = append(res.Pods, row)
+	}
+	sort.SliceStable(res.Pods, func(i, j int) bool { return res.Pods[i].Matches > res.Pods[j].Matches })
+	return res, nil
+}
+
 // mergeStampedLines orders lines chronologically (stable, so equal or
 // unknown times keep their stream order) and appends the notes last.
 func mergeStampedLines(lines []stampedLine, notes []string) string {

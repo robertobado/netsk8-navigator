@@ -261,7 +261,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleContexts(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.mgr.Contexts())
+	writeJSON(w, http.StatusOK, s.contextList())
 }
 
 func (s *Server) handleNamespaces(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +353,11 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	fields, err := fieldPickerFromQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	ctx, cancel := reqCtx(r)
 	defer cancel()
 
@@ -360,6 +365,14 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request) {
 	list, err := client.CoreV1().Pods(namespace).List(ctx, listOptionsFromQuery(r))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	if fields != nil {
+		out := make([]any, 0, len(list.Items))
+		for i := range list.Items {
+			out = append(out, withFields(kube.ToPodView(&list.Items[i]), fields.pick(&list.Items[i])))
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	out := make([]kube.PodView, 0, len(list.Items))

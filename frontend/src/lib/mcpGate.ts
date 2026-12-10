@@ -22,14 +22,22 @@ export interface McpGate {
   allowWrite: boolean
   readOnlyContexts: string[]
   readDisabledContexts: string[]
+  // Hand-set context aliases, context name → alias. A PUT merges per key and
+  // "" clears one back to the derived default.
+  contextAliases: Record<string, string>
 }
 
-const DEFAULTS: McpGate = { enabled: false, allowWrite: false, readOnlyContexts: [], readDisabledContexts: [] }
+const DEFAULTS: McpGate = { enabled: false, allowWrite: false, readOnlyContexts: [], readDisabledContexts: [], contextAliases: {} }
 const LS_KEY = 'netsk8.mcpgate'
 const ENDPOINT = '/api/mcp/gate'
 
 function sanitizeStringArray(raw: unknown, fallback: string[]): string[] {
   return Array.isArray(raw) ? raw.filter((c): c is string => typeof c === 'string') : fallback
+}
+
+function sanitizeStringMap(raw: unknown): Record<string, string> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  return Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === 'string'))
 }
 
 // Applied to both the localStorage read and every server response — neither
@@ -45,6 +53,7 @@ function sanitize(raw: unknown): McpGate {
     allowWrite: enabled && typeof m.allowWrite === 'boolean' ? m.allowWrite : false,
     readOnlyContexts: sanitizeStringArray(m.readOnlyContexts, DEFAULTS.readOnlyContexts),
     readDisabledContexts: sanitizeStringArray(m.readDisabledContexts, DEFAULTS.readDisabledContexts),
+    contextAliases: sanitizeStringMap(m.contextAliases),
   }
 }
 

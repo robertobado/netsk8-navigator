@@ -164,6 +164,8 @@ type crdItem struct {
 	// Status is a one-word health summary (see crdRowStatus), so listing an
 	// operator's objects answers "which are broken?" without a manifest each.
 	Status string `json:"status,omitempty"`
+	// Fields holds the ?field= paths picked from the full object (listfields.go).
+	Fields map[string]any `json:"fields,omitempty"`
 }
 
 // withGVRHint annotates the API server's bare "the server could not find the
@@ -192,6 +194,11 @@ func (s *Server) handleCRDList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	fields, err := fieldPickerFromQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	ctx, cancel := reqCtx(r)
 	defer cancel()
 
@@ -212,6 +219,7 @@ func (s *Server) handleCRDList(w http.ResponseWriter, r *http.Request) {
 			Hosts:     strings.Join(extractHosts(it.Object), ", "),
 			Refs:      strings.Join(extractRefs(it.Object), ", "),
 			Status:    crdRowStatus(it),
+			Fields:    fields.pick(it.Object),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

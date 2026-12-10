@@ -331,3 +331,85 @@ func latestTerminationTime(p *corev1.Pod) time.Time {
 	}
 	return since
 }
+
+// podLogTail is the end of a failed pod's crashed container's log, attached
+// to get_issues' failed items when the MCP caller asks for withLogs.
+type podLogTail struct {
+	Container string   `json:"container"`
+	Previous  bool     `json:"previous,omitempty"` // read from the instance before the current restart
+	Lines     []string `json:"lines,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
+const (
+	issueLogPods    = 10
+	issueLogLines   = 3
+	issueLogTimeout = 3 * time.Second
+)
+
+// attachFailedPodLogs fills LastLogs on the first issueLogPods pods of
+// failed, reading at most issueLogLines lines each under issueLogTimeout —
+// a slow or gone pod costs a few seconds, never the whole answer. The issues
+// feed itself never does this: the overview polls it, and one log read per
+// failed pod there would be a request storm.
+func (s *Server) attachFailedPodLogs(ctx context.Context, contextName string, failed []issueItemShape) {
+	client, err := s.mgr.ClientFor(contextName)
+	if err != nil {
+		return
+	}
+	n := 0
+	for i := range failed {
+		it := &failed[i]
+		if it.Kind != "pod" || n == issueLogPods {
+			continue
+		}
+		n++
+		it.LastLogs = readCrashTail(ctx, client, it.Namespace, it.Name)
+	}
+}
+
+func readCrashTail(ctx context.Context, client kubernetes.Interface, namespace, name string) *podLogTail {
+	ctx, cancel := context.WithTimeout(ctx, issueLogTimeout)
+	defer cancel()
+	pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return &podLogTail{Error: err.Error()}
+	}
+	container, previous, ok := crashedContainer(pod)
+	if !ok {
+		return nil // nothing exited non-zero (e.g. evicted): no log to point at
+	}
+	tail := int64(issueLogLines)
+	out := &podLogTail{Container: container, Previous: previous}
+	text, err := readContainerLogs(ctx, client, namespace, logTarget{pod: name, container: container},
+		&corev1.PodLogOptions{TailLines: &tail, Previous: previous})
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	for _, l := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		if l != "" {
+			out.Lines = append(out.Lines, l)
+		}
+	}
+	return out
+}
+
+// crashedContainer picks the container whose log explains the failure: one
+// that terminated non-zero and is still terminated (a failed Job pod), else
+// one whose last instance did (a crash loop: read --previous). Init
+// containers come first, since a failed init step stops everything after it.
+func crashedContainer(p *corev1.Pod) (name string, previous, ok bool) {
+	statuses := append(append([]corev1.ContainerStatus{}, p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...)
+	for _, cs := range statuses {
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			return cs.Name, false, true
+		}
+	}
+	for _, cs := range statuses {
+		if t := cs.LastTerminationState.Terminated; t != nil && t.ExitCode != 0 {
+			return cs.Name, true, true
+		}
+	}
+	return "", false, false
+}

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Eye, EyeOff, KeyRound, Pencil, Plug, Star, Trash2, Upload, X } from 'lucide-react'
 import {
+  api,
   commitKubeconfigImport,
   createKubeconfigContext,
   createKubeconfigUser,
@@ -14,6 +15,7 @@ import {
   previewKubeconfigImport,
   revealKubeconfigSecret,
   setCurrentContext,
+  type ContextInfo,
   type CreateKubeconfigUserInput,
   type ImportPreview,
   type KubeconfigContextView,
@@ -43,6 +45,7 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
   const [editing, setEditing] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [editNamespace, setEditNamespace] = useState('')
+  const [editAlias, setEditAlias] = useState('')
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [pings, setPings] = useState<Record<string, PingResult | 'loading'>>({})
@@ -52,6 +55,10 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
   const [confirmingDeleteUser, setConfirmingDeleteUser] = useState<string | null>(null)
 
   const viewQ = useQuery({ queryKey: ['kubeconfig'], queryFn: kubeconfigView, enabled: open })
+  // The effective alias and cloud metadata come from /api/contexts, not the
+  // raw kubeconfig view; the hand-set aliases live in the MCP gate.
+  const contextsQ = useQuery({ queryKey: ['contexts'], queryFn: api.contexts, enabled: open, refetchInterval: false })
+  const infoByName = new Map<string, ContextInfo>((contextsQ.data ?? []).map((c) => [c.name, c]))
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: ['kubeconfig'] })
@@ -94,14 +101,24 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
     setEditing(name)
     setEditName(name)
     setEditNamespace(namespace)
+    setEditAlias(mcp.contextAliases[name] ?? '')
   }
   const saveEdit = (oldName: string) =>
     run(async () => {
       const newName = editName.trim()
       await editKubeconfigContext(oldName, { newName: newName !== oldName ? newName : undefined, namespace: editNamespace })
+      await saveAlias(oldName, newName || oldName, editAlias.trim())
       if (oldName === activeCtx && newName && newName !== oldName) onSelectContext(newName)
       setEditing(null)
     })
+  // A hand-set alias is keyed by context name, so a rename moves it along.
+  const saveAlias = async (oldName: string, newName: string, alias: string) => {
+    const prev = mcp.contextAliases[oldName] ?? ''
+    const patch: Record<string, string> = {}
+    if (newName !== oldName && prev) patch[oldName] = ''
+    if (alias !== prev || (newName !== oldName && alias)) patch[newName] = alias
+    if (Object.keys(patch).length > 0) await setMcpGate({ contextAliases: patch })
+  }
 
   const doDelete = (name: string) =>
     run(async () => {
@@ -189,6 +206,9 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
                         <tr className="border-b text-left text-xs text-muted-foreground">
                           <th className="px-3 py-2 font-medium" />
                           <th className="px-3 py-2 font-medium">{t('Name')}</th>
+                          <th className="px-3 py-2 font-medium" title={t('kubeconfig.aliasHint', 'A short name MCP tools accept in place of the context name')}>
+                            {t('kubeconfig.alias', 'Alias')}
+                          </th>
                           <th className="px-3 py-2 font-medium">{t('kubeconfig.cluster', 'Cluster')}</th>
                           <th className="px-3 py-2 font-medium">{t('kubeconfig.user', 'User')}</th>
                           <th className="px-3 py-2 font-medium">{t('ns.label')}</th>
@@ -202,6 +222,10 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
                           <ContextRow
                             key={c.name}
                             c={c}
+                            info={infoByName.get(c.name)}
+                            aliasHandSet={!!mcp.contextAliases[c.name]}
+                            editAlias={editAlias}
+                            onEditAliasChange={setEditAlias}
                             isEditing={editing === c.name}
                             editName={editName}
                             onEditNameChange={setEditName}
@@ -266,6 +290,10 @@ export function KubeconfigManagerDialog({ open, onClose, activeCtx, onSelectCont
 // reasoning behind every registerXTool split in mcp_tools_read.go.
 function ContextRow({
   c,
+  info,
+  aliasHandSet,
+  editAlias,
+  onEditAliasChange,
   isEditing,
   editName,
   onEditNameChange,
@@ -291,6 +319,10 @@ function ContextRow({
   onSetCurrent,
 }: Readonly<{
   c: KubeconfigContextView
+  info: ContextInfo | undefined
+  aliasHandSet: boolean
+  editAlias: string
+  onEditAliasChange: (v: string) => void
   isEditing: boolean
   editName: string
   onEditNameChange: (v: string) => void
@@ -342,7 +374,13 @@ function ContextRow({
           </span>
         )}
       </td>
-      <td className="px-3 py-2 text-muted-foreground">{c.cluster}</td>
+      <td className="px-3 py-2">
+        <AliasCell info={info} aliasHandSet={aliasHandSet} isEditing={isEditing} editAlias={editAlias} onEditAliasChange={onEditAliasChange} />
+      </td>
+      <td className="px-3 py-2 text-muted-foreground">
+        {c.cluster}
+        <CloudMeta info={info} />
+      </td>
       <td className="px-3 py-2 text-muted-foreground">{c.user}</td>
       <td className="px-3 py-2">
         {isEditing ? (
@@ -384,6 +422,52 @@ function ContextRow({
         />
       </td>
     </tr>
+  )
+}
+
+// AliasCell shows the alias an agent can use for this context: one set by
+// hand reads as plain text, one derived from the cloud cluster name is muted.
+// While editing, only the hand-set value is edited; empty falls back to the
+// derived one.
+function AliasCell({
+  info,
+  aliasHandSet,
+  isEditing,
+  editAlias,
+  onEditAliasChange,
+}: Readonly<{ info: ContextInfo | undefined; aliasHandSet: boolean; isEditing: boolean; editAlias: string; onEditAliasChange: (v: string) => void }>) {
+  const t = useT()
+  if (isEditing) {
+    return (
+      <input
+        value={editAlias}
+        onChange={(e) => onEditAliasChange(e.target.value)}
+        placeholder={aliasHandSet ? '' : (info?.alias ?? t('kubeconfig.aliasAuto', 'automatic'))}
+        aria-label={t('kubeconfig.alias', 'Alias')}
+        className="w-full min-w-24 rounded border bg-background/60 px-1.5 py-0.5 text-xs"
+      />
+    )
+  }
+  if (!info?.alias) return null
+  return (
+    <span
+      className={aliasHandSet ? 'font-mono text-xs' : 'font-mono text-xs text-muted-foreground italic'}
+      title={aliasHandSet ? undefined : t('kubeconfig.aliasDerived', 'Derived from the cloud cluster name')}
+    >
+      {info.alias}
+    </span>
+  )
+}
+
+// CloudMeta is what the kubeconfig says about the cloud cluster (provider,
+// account, region), read locally — no cloud call.
+function CloudMeta({ info }: Readonly<{ info: ContextInfo | undefined }>) {
+  const parts = [info?.provider, info?.account, info?.region].filter(Boolean)
+  if (parts.length === 0) return null
+  return (
+    <span className="block text-[10px] text-muted-foreground/80" title={info?.arn}>
+      {parts.join(' · ')}
+    </span>
   )
 }
 

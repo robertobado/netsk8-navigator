@@ -25,7 +25,7 @@ import (
 // the natural place to head off the two mistakes real usage turned up:
 // guessing at a context name (each tool's schema also hard-enforces this via
 // an enum, see contextInputSchema) and not knowing where to start triaging.
-const mcpInstructions = "Always call list_contexts first and use one of the returned names verbatim as `context` in every other tool call — arbitrary strings are rejected. " +
+const mcpInstructions = "Always call list_contexts first and use one of the returned names (or its alias) verbatim as `context` in every other tool call — arbitrary strings are rejected. " +
 	"To triage what's wrong in a cluster, start with get_issues rather than listing pods yourself; get_events (like kubectl events) and get_usage (like kubectl top) explain why. " +
 	"get_resource_detail is a summary meant for display, not the full object — for limits/requests, env, volumes, probes or hostNetwork read get_manifest with a jq filter, e.g. `.spec.template.spec.containers[] | {name, resources}`. " +
 	"In list results `age` is relative (\"3d\") and `created` is the absolute RFC3339 time. " +
@@ -41,7 +41,8 @@ func (s *Server) buildMCPServer() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "netsk8-navigator", Version: versionOrDev(s.Version)}, &mcp.ServerOptions{
 		Instructions: mcpInstructions,
 	})
-	contexts := contextNames(s.mgr.Contexts())
+	srv.AddReceivingMiddleware(s.contextAliasMiddleware)
+	contexts := contextEnum(s.contextList())
 	registerReadTools(srv, s, contexts)
 	registerObserveTools(srv, s, contexts)
 	registerAccessTools(srv, s, contexts)
@@ -59,14 +60,6 @@ func versionOrDev(v string) string {
 		return "dev"
 	}
 	return v
-}
-
-func contextNames(contexts []kube.ContextInfo) []string {
-	names := make([]string, len(contexts))
-	for i, c := range contexts {
-		names[i] = c.Name
-	}
-	return names
 }
 
 // contextInputSchema builds T's input schema via reflection, same as AddTool
@@ -91,6 +84,9 @@ func contextInputSchema[T any](contexts []string) *jsonschema.Schema {
 	}
 	if p, ok := s.Properties["context"]; ok {
 		p.Enum = enum
+	}
+	if p, ok := s.Properties["contexts"]; ok && p.Items != nil {
+		p.Items.Enum = enum
 	}
 	return s
 }

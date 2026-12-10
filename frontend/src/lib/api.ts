@@ -31,6 +31,16 @@ export interface ContextInfo {
   namespace: string
   server: string
   current: boolean
+  // A short name MCP tools accept in place of the context name — derived
+  // from the cloud cluster name, or set by hand (McpGate.contextAliases).
+  alias?: string
+  // What the kubeconfig says about the cloud cluster (never a cloud call).
+  provider?: string
+  account?: string
+  region?: string
+  clusterName?: string
+  arn?: string
+  profile?: string
 }
 
 // --- Kubeconfig manager --------------------------------------------------

@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +382,61 @@ func TestHideTimestamps(t *testing.T) {
 	s := newTestServer(t, testPodForLogs("web-1"))
 	if got, err := s.fetchBoundedLogs(context.Background(), logQuery{Context: "test", Namespace: "prod", Name: "web-1", Container: "app", HideTimestamps: true}); err != nil || got != "fake logs" {
 		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// countPerPod: the grep runs over the message only — the timestamp and the
+// pod name never match — and a container with no match is still listed.
+func TestMCPGetLogs_CountPerPod(t *testing.T) {
+	s := newTestServer(t, ownedPod("db-0", "pg"), ownedPod("db-1", "pg", "exporter"))
+	logsByContainer := map[string]string{
+		"pg":       "2026-12-10T10:00:00.401000000Z GET /a 401\n2026-12-10T10:00:01Z GET /b 200\n2026-12-10T10:00:02Z uid 84014011 ok\n",
+		"exporter": "2026-12-10T10:00:00Z scrape ok\n",
+	}
+	var tails []int64
+	fakeClient(t, s).PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		ga, ok := a.(ktesting.GenericActionImpl)
+		if !ok || a.GetSubresource() != "log" {
+			return false, nil, nil
+		}
+		o, _ := ga.Value.(*corev1.PodLogOptions)
+		tails = append(tails, *o.TailLines)
+		return true, &runtime.Unknown{Raw: []byte(logsByContainer[o.Container])}, nil
+	})
+	enableMCP(s, false)
+	session := mcpConnect(t, s)
+
+	text, isErr := toolText(t, session, "get_logs", map[string]any{
+		"context": "test", "namespace": "prod", "kind": "statefulset", "name": "db", "countPerPod": true,
+		"filter": map[string]any{"grep": `\b401\b|db-`},
+	})
+	if isErr {
+		t.Fatal(text)
+	}
+	var got logMatchCounts
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("%v: %s", err, text)
+	}
+	want := []logMatchCount{
+		{Pod: "db-0", Container: "pg", Matches: 1, LinesRead: 3},
+		{Pod: "db-1", Container: "pg", Matches: 1, LinesRead: 3},
+		{Pod: "db-1", Container: "exporter", Matches: 0, LinesRead: 1},
+	}
+	if got.Total != 2 || !reflect.DeepEqual(got.Pods, want) {
+		t.Errorf("got %+v", got)
+	}
+	for _, n := range tails {
+		if n != 2000 {
+			t.Errorf("a count without tailLines should read the 2000-line maximum, read %d", n)
+		}
+	}
+
+	// jq still shapes the answer.
+	text, _ = toolText(t, session, "get_logs", map[string]any{
+		"context": "test", "namespace": "prod", "kind": "statefulset", "name": "db", "countPerPod": true,
+		"filter": map[string]any{"grep": "GET", "jq": `.pods[] | select(.matches > 0) | .pod`, "raw": true},
+	})
+	if text != "db-0\ndb-1" {
+		t.Errorf("jq over the counts = %q", text)
 	}
 }

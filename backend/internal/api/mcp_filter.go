@@ -26,7 +26,7 @@ import (
 // then maxBytes.
 type outputFilter struct {
 	Jq            string `json:"jq,omitempty" jsonschema:"jq program (github.com/itchyny/gojq syntax) run over the result server-side. list_resources, list_pods and list_crd_resources return a bare JSON array of summary rows, so '.[] | {name, status}' or 'length' work — and '.items[]' is accepted there too. get_usage is {items, ...}; get_issues is {pending, failed, nodesNotReady, summary}; get_manifest / get_crd_manifest are the full object (.spec, .status, ...). A YAML manifest is parsed to JSON, filtered, then re-emitted as YAML. Multiple outputs come back one per line, like jq -c; add raw for jq -r. A runtime jq error names the input's top-level keys."`
-	Grep          string `json:"grep,omitempty" jsonschema:"keep only result lines matching this RE2 regular expression, e.g. 'error|failed' (applied after jq). Without jq a list result is split one item per line first, so grep / grepV / head / tail / count act per item"`
+	Grep          string `json:"grep,omitempty" jsonschema:"keep only result lines matching this RE2 regular expression, e.g. 'error|failed', or '\\b401\\b' for a whole word (applied after jq). Without jq a list result is split one item per line first, so grep / grepV / head / tail / count act per item"`
 	GrepV         string `json:"grepV,omitempty" jsonschema:"drop result lines matching this RE2 regular expression (applied after grep)"`
 	IgnoreCase    bool   `json:"ignoreCase,omitempty" jsonschema:"make grep and grepV case-insensitive, like grep -i"`
 	Context       int    `json:"context,omitempty" jsonschema:"with grep: also keep N lines before and after every match, like grep -C N; a -- line separates groups that aren't adjacent"`

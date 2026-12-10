@@ -66,6 +66,7 @@ type fakeManager struct {
 	gvrs     map[string]kube.Resource
 	crds     []apiextensionsv1.CustomResourceDefinition
 	execInfo map[string][2]string // context -> [command, profile], for ExecInfoFor
+	contexts []kube.ContextInfo   // overrides the single "test" context when set
 }
 
 // withExecInfo seeds what ExecInfoFor returns for a context — for tests of
@@ -176,6 +177,9 @@ func newFakeManager(objs ...runtime.Object) *fakeManager {
 }
 
 func (f *fakeManager) Contexts() []kube.ContextInfo {
+	if f.contexts != nil {
+		return append([]kube.ContextInfo(nil), f.contexts...)
+	}
 	return []kube.ContextInfo{{Name: "test", Cluster: "test", Current: true}}
 }
 func (f *fakeManager) ConfigPath() string                             { return "/fake/kubeconfig" }

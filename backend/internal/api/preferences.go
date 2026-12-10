@@ -54,6 +54,9 @@ func (s *Server) handlePutMCPGate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	merged, err := mergeGate(resolveMCPGate(s.cfg), patch)
+	if err == nil && gatePayloadFromRaw(patch).ContextAliases != nil {
+		err = s.validateAliases(gatePayloadFromRaw(merged).aliases())
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

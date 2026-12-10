@@ -52,6 +52,11 @@ type ContextInfo struct {
 	Namespace string `json:"namespace"`
 	Server    string `json:"server"`
 	Current   bool   `json:"current"`
+	// Alias is a short name usable wherever a context name is (MCP tools):
+	// derived from the cloud cluster name (see deriveAliases), or set by hand
+	// in the kubeconfig manager — that override is applied by the API layer.
+	Alias string `json:"alias,omitempty"`
+	ContextMeta
 }
 
 // NewManager loads the kubeconfig using the standard loading rules (respects
@@ -139,8 +144,12 @@ func (m *Manager) Contexts() []ContextInfo {
 			Namespace: ctx.Namespace,
 			Current:   name == m.rawConfig.CurrentContext,
 		}
-		if cluster, ok := m.rawConfig.Clusters[ctx.Cluster]; ok {
+		cluster := m.rawConfig.Clusters[ctx.Cluster]
+		if cluster != nil {
 			info.Server = cluster.Server
+		}
+		if !m.inCluster {
+			info.ContextMeta = contextMeta(name, ctx, cluster, m.rawConfig.AuthInfos[ctx.AuthInfo])
 		}
 		if info.Namespace == "" {
 			info.Namespace = "default"
@@ -148,6 +157,7 @@ func (m *Manager) Contexts() []ContextInfo {
 		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	deriveAliases(out)
 	return out
 }
 

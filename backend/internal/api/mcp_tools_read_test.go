@@ -92,7 +92,7 @@ func TestWithListQuery(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := withListQuery("/pods", tc.namespace, tc.label, tc.field); got != tc.want {
+			if got := withListQuery("/pods", tc.namespace, tc.label, tc.field, nil); got != tc.want {
 				t.Errorf("withListQuery = %q, want %q", got, tc.want)
 			}
 		})
@@ -100,7 +100,7 @@ func TestWithListQuery(t *testing.T) {
 }
 
 func TestCompactPods_TrimsToEssentialFields(t *testing.T) {
-	body := []byte(`[{"name":"web-0","namespace":"prod","status":"Running","ready":1,"total":1,"restarts":0,"node":"n1","age":"2024-01-01T00:00:00Z","reason":"","ip":"10.0.0.1","containers":["app","sidecar"],"ownerKind":"ReplicaSet","ownerName":"web-abc","finalizers":["x"]}]`)
+	body := []byte(`[{"name":"web-0","namespace":"prod","status":"Running","ready":1,"total":1,"restarts":0,"node":"n1","age":"2024-01-01T00:00:00Z","reason":"","ip":"10.0.0.1","containers":["app","sidecar"],"ownerKind":"ReplicaSet","ownerName":"web-abc","finalizers":["x"],"fields":{".spec.priority":0}}]`)
 	got := compactPods(body)
 
 	var out []map[string]any
@@ -165,7 +165,7 @@ func TestMCPHandler_ReadToolBlockedForDisabledContext(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "prod"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	})
-	s.mcpFlags.set(true, false, nil, map[string]bool{"test": true}) // enabled, but "test" disabled for reads
+	s.mcpFlags.set(true, false, nil, map[string]bool{"test": true}, nil) // enabled, but "test" disabled for reads
 	session := mcpConnect(t, s)
 
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{
@@ -190,7 +190,7 @@ func TestMCPHandler_ReadToolAllowedForOtherContexts(t *testing.T) {
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	})
 	// Some other context is read-disabled — "test" itself must be unaffected.
-	s.mcpFlags.set(true, false, nil, map[string]bool{"some-other-context": true})
+	s.mcpFlags.set(true, false, nil, map[string]bool{"some-other-context": true}, nil)
 	session := mcpConnect(t, s)
 
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{

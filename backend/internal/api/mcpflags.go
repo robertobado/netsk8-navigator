@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 
 	"github.com/robertobado/netsk8-navigator/backend/internal/config"
@@ -17,6 +18,7 @@ type MCPFlags struct {
 	allowWrite           bool
 	readOnlyContexts     map[string]bool
 	readDisabledContexts map[string]bool
+	contextAliases       map[string]string
 
 	// store and launchAllowWrite back a --mcp-stdio server only (see
 	// newStdioMCPFlags); both are nil/false for the HTTP path. When store is
@@ -108,10 +110,27 @@ func (f *MCPFlags) ReadAllowedFor(contextName string) bool {
 	return f.enabled && !f.readDisabledContexts[contextName]
 }
 
-func (f *MCPFlags) set(enabled, allowWrite bool, readOnlyContexts, readDisabledContexts map[string]bool) {
+// ContextAliases returns the hand-set context aliases (context name →
+// alias) from the kubeconfig manager — live from disk for a stdio server,
+// like the other per-context settings. Nil-safe: a Server without flags
+// (tests, a bare REST server) has none.
+func (f *MCPFlags) ContextAliases() map[string]string {
+	if f == nil {
+		return nil
+	}
+	if f.store != nil {
+		return gatePayloadFromRaw(f.store.ReloadMCPGate()).aliases()
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.contextAliases
+}
+
+func (f *MCPFlags) set(enabled, allowWrite bool, readOnlyContexts, readDisabledContexts map[string]bool, aliases map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.enabled, f.allowWrite, f.readOnlyContexts, f.readDisabledContexts = enabled, allowWrite, readOnlyContexts, readDisabledContexts
+	f.contextAliases = aliases
 }
 
 // gatePayload is the wire/persisted shape of the /mcp security gate — the
@@ -123,6 +142,17 @@ type gatePayload struct {
 	AllowWrite           *bool     `json:"allowWrite,omitempty"`
 	ReadOnlyContexts     *[]string `json:"readOnlyContexts,omitempty"`
 	ReadDisabledContexts *[]string `json:"readDisabledContexts,omitempty"`
+	// ContextAliases maps a context name to the short alias set for it by
+	// hand; not a security control, but it lives here because every MCP
+	// process already re-reads this payload live.
+	ContextAliases *map[string]string `json:"contextAliases,omitempty"`
+}
+
+func (g gatePayload) aliases() map[string]string {
+	if g.ContextAliases == nil {
+		return nil
+	}
+	return *g.ContextAliases
 }
 
 // applyFromGate re-derives the flags from a raw gate payload (the
@@ -137,7 +167,7 @@ func (f *MCPFlags) applyFromGate(raw json.RawMessage) {
 	_ = json.Unmarshal(raw, &g) // best-effort; zero value = disabled
 	enabled := g.Enabled != nil && *g.Enabled
 	allowWrite := enabled && g.AllowWrite != nil && *g.AllowWrite
-	f.set(enabled, allowWrite, toSet(derefSlice(g.ReadOnlyContexts)), toSet(derefSlice(g.ReadDisabledContexts)))
+	f.set(enabled, allowWrite, toSet(derefSlice(g.ReadOnlyContexts)), toSet(derefSlice(g.ReadDisabledContexts)), g.aliases())
 }
 
 // parseContextSets pulls readOnlyContexts and readDisabledContexts (each a
@@ -174,6 +204,22 @@ func mergeGate(current, patch json.RawMessage) (json.RawMessage, error) {
 	if pat.ReadDisabledContexts != nil {
 		cur.ReadDisabledContexts = pat.ReadDisabledContexts
 	}
+	if pat.ContextAliases != nil {
+		// Merged per key: the dialog sends one context's alias at a time,
+		// and "" clears that one back to the derived default.
+		merged := map[string]string{}
+		for k, v := range cur.aliases() {
+			merged[k] = v
+		}
+		for k, v := range *pat.ContextAliases {
+			if v = strings.TrimSpace(v); v == "" {
+				delete(merged, k)
+			} else {
+				merged[k] = v
+			}
+		}
+		cur.ContextAliases = &merged
+	}
 	return canonicalGate(cur), nil
 }
 
@@ -187,15 +233,17 @@ func mergeGate(current, patch json.RawMessage) (json.RawMessage, error) {
 func canonicalGate(g gatePayload) json.RawMessage {
 	enabled := g.Enabled != nil && *g.Enabled
 	out := struct {
-		Enabled              bool     `json:"enabled"`
-		AllowWrite           bool     `json:"allowWrite"`
-		ReadOnlyContexts     []string `json:"readOnlyContexts"`
-		ReadDisabledContexts []string `json:"readDisabledContexts"`
+		Enabled              bool              `json:"enabled"`
+		AllowWrite           bool              `json:"allowWrite"`
+		ReadOnlyContexts     []string          `json:"readOnlyContexts"`
+		ReadDisabledContexts []string          `json:"readDisabledContexts"`
+		ContextAliases       map[string]string `json:"contextAliases,omitempty"`
 	}{
 		Enabled:              enabled,
 		AllowWrite:           enabled && g.AllowWrite != nil && *g.AllowWrite,
 		ReadOnlyContexts:     orEmptySlice(derefSlice(g.ReadOnlyContexts)),
 		ReadDisabledContexts: orEmptySlice(derefSlice(g.ReadDisabledContexts)),
+		ContextAliases:       g.aliases(),
 	}
 	b, _ := json.Marshal(out)
 	return b

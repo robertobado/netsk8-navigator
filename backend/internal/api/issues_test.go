@@ -2,14 +2,19 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/robertobado/netsk8-navigator/backend/internal/config"
 )
@@ -259,5 +264,82 @@ func TestHandleIssues_SupersededJobPodsAreDropped(t *testing.T) {
 	}
 	if out.Failed[0].Message != "container sync exited with code 3" {
 		t.Errorf("message = %q, want the exit code", out.Failed[0].Message)
+	}
+}
+
+// withLogs: each failed pod carries the tail of the container that exited
+// non-zero — the previous instance of a crash-looping one, the current one of
+// a pod that stays failed — and get_issues without it reads no logs at all.
+func TestMCPGetIssues_WithLogs(t *testing.T) {
+	crashLoop := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-1", Namespace: "prod"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "proxy"}, {Name: "api"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "proxy", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			{Name: "api", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}},
+		}},
+	}
+	failedJobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "migrate-x", Namespace: "prod"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "migrate"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "migrate", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2}}},
+		}},
+	}
+	s := newTestServer(t, crashLoop, failedJobPod)
+	var reads []string
+	fakeClient(t, s).PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		ga, ok := a.(ktesting.GenericActionImpl)
+		if !ok || a.GetSubresource() != "log" {
+			return false, nil, nil
+		}
+		o, _ := ga.Value.(*corev1.PodLogOptions)
+		reads = append(reads, fmt.Sprintf("%s previous=%v tail=%d", o.Container, o.Previous, *o.TailLines))
+		return true, &runtime.Unknown{Raw: []byte("starting\npanic: " + o.Container + " exploded\n")}, nil
+	})
+	enableMCP(s, false)
+	session := mcpConnect(t, s)
+
+	if _, isErr := toolText(t, session, "get_issues", map[string]any{"context": "test"}); isErr || len(reads) != 0 {
+		t.Fatalf("plain get_issues read logs: %v", reads)
+	}
+	text, isErr := toolText(t, session, "get_issues", map[string]any{"context": "test", "withLogs": true})
+	if isErr {
+		t.Fatal(text)
+	}
+	var got struct {
+		Failed []issueItemShape `json:"failed"`
+	}
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]*podLogTail{}
+	for _, it := range got.Failed {
+		byName[it.Name] = it.LastLogs
+	}
+	if l := byName["api-1"]; l == nil || l.Container != "api" || !l.Previous || len(l.Lines) != 2 || l.Lines[1] != "panic: api exploded" {
+		t.Errorf("crash loop tail = %+v", l)
+	}
+	if l := byName["migrate-x"]; l == nil || l.Container != "migrate" || l.Previous || len(l.Lines) != 2 {
+		t.Errorf("failed pod tail = %+v", l)
+	}
+	sort.Strings(reads)
+	if want := []string{"api previous=true tail=3", "migrate previous=false tail=3"}; !reflect.DeepEqual(reads, want) {
+		t.Errorf("log reads = %v, want %v", reads, want)
+	}
+}
+
+func TestCrashedContainer(t *testing.T) {
+	evicted := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}}
+	if _, _, ok := crashedContainer(evicted); ok {
+		t.Error("an evicted pod has no crashed container")
+	}
+	initFailed := &corev1.Pod{Status: corev1.PodStatus{
+		InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}}},
+		ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}}},
+	}}
+	if name, prev, ok := crashedContainer(initFailed); !ok || name != "init" || prev {
+		t.Errorf("got %s previous=%v ok=%v, want the failed init container", name, prev, ok)
 	}
 }

@@ -12,8 +12,9 @@ vi.mock('@/lib/i18n', () => ({ useT: () => (key: string, fallback?: string) => f
 // Stateful stand-in for PUT/GET /api/mcp/gate — the MCP read/write pins go
 // through the dedicated gate endpoint now (see lib/mcpGate.ts), so these
 // tests need it to actually merge patches and echo them back.
-type Gate = { enabled: boolean; allowWrite: boolean; readOnlyContexts: string[]; readDisabledContexts: string[] }
+type Gate = { enabled: boolean; allowWrite: boolean; readOnlyContexts: string[]; readDisabledContexts: string[]; contextAliases?: Record<string, string> }
 let gateStore: Gate = { enabled: true, allowWrite: true, readOnlyContexts: [], readDisabledContexts: [] }
+const gatePuts: Partial<Gate>[] = []
 function canonicalizeGate(g: Gate): Gate {
   const enabled = !!g.enabled
   return {
@@ -21,13 +22,27 @@ function canonicalizeGate(g: Gate): Gate {
     allowWrite: enabled && !!g.allowWrite,
     readOnlyContexts: g.readOnlyContexts ?? [],
     readDisabledContexts: g.readDisabledContexts ?? [],
+    contextAliases: g.contextAliases ?? {},
   }
+}
+// contextAliases merges per key and "" deletes, like the backend's mergeGate.
+function mergeGatePatch(cur: Gate, patch: Partial<Gate>): Gate {
+  const aliases = { ...cur.contextAliases }
+  for (const [k, v] of Object.entries(patch.contextAliases ?? {})) {
+    if (v) aliases[k] = v
+    else delete aliases[k]
+  }
+  return { ...cur, ...patch, contextAliases: aliases }
 }
 vi.stubGlobal(
   'fetch',
   vi.fn(async (url: string, init?: RequestInit) => {
     if (typeof url === 'string' && url.includes('/api/mcp/gate')) {
-      if (init?.method === 'PUT') gateStore = canonicalizeGate({ ...gateStore, ...JSON.parse(String(init.body)) })
+      if (init?.method === 'PUT') {
+        const patch = JSON.parse(String(init.body)) as Partial<Gate>
+        gatePuts.push(patch)
+        gateStore = canonicalizeGate(mergeGatePatch(gateStore, patch))
+      }
       return { ok: true, json: async () => canonicalizeGate(gateStore) }
     }
     return { ok: true, json: async () => ({}) }
@@ -47,6 +62,7 @@ const {
   commitKubeconfigImportMock,
   revealKubeconfigSecretMock,
   pingContextMock,
+  contextsMock,
 } = vi.hoisted(() => ({
   kubeconfigViewMock: vi.fn(),
   setCurrentContextMock: vi.fn(),
@@ -60,9 +76,11 @@ const {
   commitKubeconfigImportMock: vi.fn(),
   revealKubeconfigSecretMock: vi.fn(),
   pingContextMock: vi.fn(),
+  contextsMock: vi.fn(),
 }))
 
 vi.mock('@/lib/api', () => ({
+  api: { contexts: contextsMock },
   kubeconfigView: kubeconfigViewMock,
   setCurrentContext: setCurrentContextMock,
   editKubeconfigContext: editKubeconfigContextMock,
@@ -157,6 +175,8 @@ beforeEach(async () => {
   commitKubeconfigImportMock.mockReset().mockResolvedValue(undefined)
   revealKubeconfigSecretMock.mockReset()
   pingContextMock.mockReset()
+  contextsMock.mockReset().mockResolvedValue([])
+  gatePuts.length = 0
 })
 
 function findRow(name: string) {
@@ -256,6 +276,47 @@ describe('KubeconfigManagerDialog', () => {
 
     await waitFor(() => expect(editKubeconfigContextMock).toHaveBeenCalledWith('prod', { newName: 'prod-renamed', namespace: 'default' }))
     expect(onSelectContext).toHaveBeenCalledWith('prod-renamed')
+  })
+
+  it('shows the alias and cloud metadata, a derived alias muted', async () => {
+    contextsMock.mockResolvedValue([
+      {
+        name: 'prod',
+        cluster: 'prod-cluster',
+        user: 'u',
+        namespace: 'default',
+        server: '',
+        current: true,
+        alias: 'payments',
+        provider: 'eks',
+        account: '123456789012',
+        region: 'us-east-1',
+      },
+    ])
+    renderDialog()
+    const alias = await screen.findByText('payments')
+    expect(alias.className).toContain('italic')
+    expect(within(findRow('prod')).getByText('eks · 123456789012 · us-east-1')).toBeTruthy()
+  })
+
+  it('sets an alias from the edit row, and a rename carries a hand-set alias along', async () => {
+    const user = userEvent.setup()
+    renderDialog({ activeCtx: 'staging' })
+    await screen.findByText('Contexts')
+
+    let row = findRow('prod')
+    await user.click(within(row).getByTitle('Edit'))
+    await user.type(within(row).getByLabelText('Alias'), 'p1')
+    await user.click(within(row).getByLabelText('Save'))
+    await waitFor(() => expect(gatePuts).toContainEqual({ contextAliases: { prod: 'p1' } }))
+
+    row = findRow('prod')
+    await user.click(within(row).getByTitle('Edit'))
+    const nameInput = within(row).getByDisplayValue('prod')
+    await user.clear(nameInput)
+    await user.type(nameInput, 'prod-2')
+    await user.click(within(row).getByLabelText('Save'))
+    await waitFor(() => expect(gatePuts).toContainEqual({ contextAliases: { prod: '', 'prod-2': 'p1' } }))
   })
 
   it('deletes a context after confirmation and surfaces an orphan notice', async () => {

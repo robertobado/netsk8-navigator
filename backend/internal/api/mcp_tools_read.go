@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -34,6 +35,7 @@ type namespaceScopedListArgs struct {
 	Compact       bool         `json:"compact,omitempty" jsonschema:"when true, return only name/namespace/status/ready/restarts/node/age/reason per pod — drops containers, IP, owner refs and finalizers to keep a large list within the token budget"`
 	Limit         int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned; omit for no limit"`
 	Since         string       `json:"since,omitempty" jsonschema:"optional RFC3339 timestamp; only items created/changed at or after this are returned"`
+	Fields        []string     `json:"fields,omitempty" jsonschema:"jq paths read from each full object and added to its row under fields, e.g. [\".spec.csi.volumeHandle\", \".spec.claimRef.name\"] — what the summary row lacks, without a get_manifest per item (up to 20; a path with several outputs gives an array)"`
 	Filter        outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
 }
 
@@ -63,6 +65,7 @@ type crdListArgs struct {
 	LabelSelector string       `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector, e.g. app=nginx; matched server-side"`
 	FieldSelector string       `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector; matched server-side"`
 	Limit         int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned; omit for no limit"`
+	Fields        []string     `json:"fields,omitempty" jsonschema:"jq paths read from each full object and added to its row under fields, e.g. [\".spec.csi.volumeHandle\", \".spec.claimRef.name\"] — what the summary row lacks, without a get_manifest per item (up to 20; a path with several outputs gives an array)"`
 	Filter        outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
 }
 
@@ -102,10 +105,13 @@ func contextPath(context, suffix string) string {
 }
 
 // withListQuery appends the optional ?namespace=/?labelSelector=/?fieldSelector=
-// filters that list_pods, list_resources, and list_crd_resources all share.
+// filters and ?field= picks that list_pods, list_resources, and list_crd_resources all share.
 // Empty values are dropped; with none set the path is returned unchanged.
-func withListQuery(path, namespace, labelSelector, fieldSelector string) string {
+func withListQuery(path, namespace, labelSelector, fieldSelector string, fields []string) string {
 	q := url.Values{}
+	for _, f := range fields {
+		q.Add("field", f)
+	}
 	if ns := listNamespace(namespace); ns != "" {
 		q.Set("namespace", ns)
 	}
@@ -229,6 +235,7 @@ type listResourcesArgs struct {
 	LabelSelector string       `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector, e.g. app=nginx,tier!=frontend; matched server-side"`
 	FieldSelector string       `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector, e.g. metadata.name=my-cm; matched server-side"`
 	Limit         int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned; omit for no limit"`
+	Fields        []string     `json:"fields,omitempty" jsonschema:"jq paths read from each full object and added to its row under fields, e.g. [\".spec.csi.volumeHandle\", \".spec.claimRef.name\"] — what the summary row lacks, without a get_manifest per item (up to 20; a path with several outputs gives an array)"`
 	Filter        outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
 }
 
@@ -242,14 +249,17 @@ type getLogsArgs struct {
 	Since          string       `json:"since,omitempty" jsonschema:"only lines newer than this: a duration like 30m, 2h or 1d (like kubectl --since) or an RFC3339 timestamp"`
 	HideTimestamps bool         `json:"hideTimestamps,omitempty" jsonschema:"drop the timestamp the API prepends to every line (about 30 characters each) — lines are still ordered by it, like kubectl logs without --timestamps"`
 	Previous       bool         `json:"previous,omitempty" jsonschema:"read the previous, terminated instance of the container, like kubectl logs -p — what a crash-looping pod said before it died"`
+	CountPerPod    bool         `json:"countPerPod,omitempty" jsonschema:"instead of the lines, return how many match filter.grep / grepV in each pod/container (zeros included, busiest first) plus the total — grep sees only the message, never the timestamp or pod name. Reads up to 2000 lines per container unless tailLines is set; linesRead shows the window each count covers"`
 	Filter         outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters over the log text, to save context-window tokens: grep / grepV (RE2 line filters; ignoreCase, context for grep -C), count, head, tail, maxLineLength (like cut -c1-N), maxBytes (jq does not apply to plain-text logs)"`
 }
 
 type getIssuesArgs struct {
-	Context string       `json:"context" jsonschema:"kubeconfig context name"`
-	Limit   int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned per section; omit for no limit"`
-	Since   string       `json:"since,omitempty" jsonschema:"optional RFC3339 timestamp; only items since this are returned"`
-	Filter  outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
+	Context  string       `json:"context,omitempty" jsonschema:"kubeconfig context name or alias"`
+	Contexts []string     `json:"contexts,omitempty" jsonschema:"instead of context: up to 10 contexts (names or aliases) to compare in one call; the result is then {contextName: result}. List them explicitly — there's no 'all', since each one may start an SSO login"`
+	Limit    int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned per section; omit for no limit"`
+	Since    string       `json:"since,omitempty" jsonschema:"optional RFC3339 timestamp; only items since this are returned"`
+	WithLogs bool         `json:"withLogs,omitempty" jsonschema:"also attach, to the first 10 failed pods, the last 3 log lines of the container that exited non-zero (its previous instance when it has restarted) — one log read per pod, so it costs a few seconds"`
+	Filter   outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
 }
 
 // registerListPodsTool, registerListResourcesTool, registerListCRDResourcesTool,
@@ -269,7 +279,7 @@ func registerListPodsTool(srv *mcp.Server, s *Server, contexts []string) {
 		if err := s.readBlockedFor(args.Context); err != nil {
 			return nil, nil, err
 		}
-		path := withListQuery(contextPath(args.Context, "pods"), args.Namespace, args.LabelSelector, args.FieldSelector)
+		path := withListQuery(contextPath(args.Context, "pods"), args.Namespace, args.LabelSelector, args.FieldSelector, args.Fields)
 		status, body := s.callREST(ctx, "GET", path, nil)
 		if status < 200 || status >= 300 {
 			return toolResult(status, body)
@@ -295,7 +305,7 @@ func registerListResourcesTool(srv *mcp.Server, s *Server, contexts []string) {
 		if resource == "" {
 			return nil, nil, fmt.Errorf("resource is required, e.g. deployments")
 		}
-		path := withListQuery(contextPath(args.Context, "resources/"+url.PathEscape(catalogResource(resource))), args.Namespace, args.LabelSelector, args.FieldSelector)
+		path := withListQuery(contextPath(args.Context, "resources/"+url.PathEscape(catalogResource(resource))), args.Namespace, args.LabelSelector, args.FieldSelector, args.Fields)
 		status, body := s.callREST(ctx, "GET", path, nil)
 		if status < 200 || status >= 300 {
 			return toolResult(status, body)
@@ -315,7 +325,7 @@ func registerListCRDResourcesTool(srv *mcp.Server, s *Server, contexts []string)
 			return nil, nil, err
 		}
 		suffix := fmt.Sprintf("crd/%s/%s/%s", url.PathEscape(args.Group), url.PathEscape(args.Version), url.PathEscape(args.Resource))
-		path := withListQuery(contextPath(args.Context, suffix), args.Namespace, args.LabelSelector, args.FieldSelector)
+		path := withListQuery(contextPath(args.Context, suffix), args.Namespace, args.LabelSelector, args.FieldSelector, args.Fields)
 		status, body := s.callREST(ctx, "GET", path, nil)
 		if status < 200 || status >= 300 {
 			return toolResult(status, body)
@@ -328,17 +338,31 @@ func registerGetLogsTool(srv *mcp.Server, s *Server, contexts []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "get_logs",
 		Description: "Get recent log lines (bounded, non-streaming — not a live tail) from one pod, or with kind from every pod behind a deployment/statefulset/daemonset/replicaset/job/service in one call (like kubectl logs deploy/NAME), merged by time. " +
-			"Use since (e.g. 30m) for a time window and previous for a crashed container; then cut the result down with filter: grep (with ignoreCase / context), grepV, count, tail, maxLineLength — the equivalent of `| grep -i … | tail -20 | cut -c1-260`.",
+			"Use since (e.g. 30m) for a time window and previous for a crashed container; then cut the result down with filter: grep (with ignoreCase / context), grepV, count, tail, maxLineLength — the equivalent of `| grep -i … | tail -20 | cut -c1-260`. " +
+			"countPerPod with filter.grep answers \"which replica is throwing these\" in one call; use \\b for a whole word, e.g. grep \\b401\\b.",
 		Annotations: readOnly(),
 		InputSchema: contextInputSchema[getLogsArgs](contexts),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getLogsArgs) (*mcp.CallToolResult, any, error) {
 		if err := s.readBlockedFor(args.Context); err != nil {
 			return nil, nil, err
 		}
-		logs, err := s.fetchBoundedLogs(ctx, logQuery{
+		q := logQuery{
 			Context: args.Context, Namespace: args.Namespace, Kind: args.Kind, Name: args.Name,
 			Container: args.Container, Since: args.Since, TailLines: args.TailLines, Previous: args.Previous, HideTimestamps: args.HideTimestamps,
-		})
+		}
+		if args.CountPerPod {
+			counts, err := s.countLogMatches(ctx, q, args.Filter)
+			if err != nil {
+				return nil, nil, err
+			}
+			body, err := json.Marshal(counts)
+			if err != nil {
+				return nil, nil, err
+			}
+			// grep / grepV were spent on the count; jq and maxBytes still shape it.
+			return finishRead(http.StatusOK, body, outputFilter{Jq: args.Filter.Jq, Raw: args.Filter.Raw, MaxBytes: args.Filter.MaxBytes}, false)
+		}
+		logs, err := s.fetchBoundedLogs(ctx, q)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -353,25 +377,28 @@ func registerGetLogsTool(srv *mcp.Server, s *Server, contexts []string) {
 func registerGetIssuesTool(srv *mcp.Server, s *Server, contexts []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_issues",
-		Description: "Get the same unhealthy-resource feed the app's overview page shows: pending pods, failed/crash-looping pods, and not-ready nodes, each with a reason and message, plus a summary grouped by cause. The best starting point for triaging what's wrong in a cluster. limit/since keep the response small on a busy cluster; the summary always reflects the true total even when the lists are capped.",
+		Description: "Get the same unhealthy-resource feed the app's overview page shows: pending pods, failed/crash-looping pods, and not-ready nodes, each with a reason and message, plus a summary grouped by cause. The best starting point for triaging what's wrong in a cluster. limit/since keep the response small on a busy cluster; the summary always reflects the true total even when the lists are capped. withLogs adds the last log lines of each failed pod's crashed container, saving a get_logs call per pod. With contexts, compares several clusters in one call.",
 		Annotations: readOnly(),
 		InputSchema: contextInputSchema[getIssuesArgs](contexts),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getIssuesArgs) (*mcp.CallToolResult, any, error) {
-		if err := s.readBlockedFor(args.Context); err != nil {
-			return nil, nil, err
-		}
-		status, body := s.callREST(ctx, "GET", contextPath(args.Context, "issues"), nil)
-		if status < 200 || status >= 300 {
-			return toolResult(status, body)
-		}
-		return finishRead(status, shapeIssues(body, args.Limit, args.Since), args.Filter, false)
+		return s.perContext(ctx, args.Context, args.Contexts, args.Filter, func(ctx context.Context, name string) (int, []byte) {
+			status, body := s.callREST(ctx, "GET", contextPath(name, "issues"), nil)
+			if status < 200 || status >= 300 {
+				return status, body
+			}
+			var attachLogs func([]issueItemShape)
+			if args.WithLogs {
+				attachLogs = func(failed []issueItemShape) { s.attachFailedPodLogs(ctx, name, failed) }
+			}
+			return status, shapeIssues(body, args.Limit, args.Since, attachLogs)
+		})
 	})
 }
 
 func registerReadTools(srv *mcp.Server, s *Server, contexts []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_contexts",
-		Description: "List the kubeconfig contexts (clusters) this app can connect to.",
+		Description: "List the kubeconfig contexts (clusters) this app can connect to, with what the kubeconfig says about each cloud cluster — provider (eks/gke/aks), account (AWS account or GCP project), region, clusterName, arn, profile — and a short alias that every tool accepts in place of the context name.",
 		Annotations: readOnly(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
 		return toolResult(s.callREST(ctx, "GET", "/api/contexts", nil))
@@ -402,7 +429,16 @@ func registerReadTools(srv *mcp.Server, s *Server, contexts []string) {
 	registerCRDGetTool(srv, s, contexts, "get_crd_manifest", "Get a CRD instance's current manifest as YAML text, by group/version/resource/namespace/name (from list_crd_kinds); the jq filter runs over the parsed document.", "manifest")
 
 	registerGetLogsTool(srv, s, contexts)
-	registerSimpleGetTool(srv, s, contexts, "get_overview", "Get cluster-wide counts: node/pod/namespace totals, ready nodes, and pods by phase (running/pending/failed).", "overview")
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_overview",
+		Description: "Get cluster-wide counts: node/pod/namespace totals, ready nodes, and pods by phase (running/pending/failed). With contexts, compares several clusters in one call.",
+		Annotations: readOnly(),
+		InputSchema: contextInputSchema[multiContextArgs](contexts),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args multiContextArgs) (*mcp.CallToolResult, any, error) {
+		return s.perContext(ctx, args.Context, args.Contexts, args.Filter, func(ctx context.Context, name string) (int, []byte) {
+			return s.callREST(ctx, "GET", contextPath(name, "overview"), nil)
+		})
+	})
 	registerGetIssuesTool(srv, s, contexts)
 }
 
@@ -467,7 +503,7 @@ func filterSince(items []json.RawMessage, field, since string) []json.RawMessage
 // compactPodFields are the pod-row fields compactPods keeps — enough to
 // triage (who, where, health, how old, why) without the bulk of a full
 // PodView (containers, IP, owner refs, finalizers, deletedAt).
-var compactPodFields = []string{"name", "namespace", "status", "ready", "total", "restarts", "node", "age", "reason"}
+var compactPodFields = []string{"name", "namespace", "status", "ready", "total", "restarts", "node", "age", "reason", "fields"}
 
 // compactPods trims each pod in a list response down to compactPodFields. An
 // all-namespaces pod list is the MCP response most likely to blow an agent's
@@ -501,12 +537,13 @@ func compactPods(body []byte) []byte {
 // issues.go, so the REST response shape stays exactly what it is today and
 // this stays purely a consumer of it, like every other MCP tool.
 type issueItemShape struct {
-	Kind      string `json:"kind"`
-	Namespace string `json:"namespace,omitempty"`
-	Name      string `json:"name"`
-	Since     string `json:"since"`
-	Reason    string `json:"reason"`
-	Message   string `json:"message"`
+	Kind      string      `json:"kind"`
+	Namespace string      `json:"namespace,omitempty"`
+	Name      string      `json:"name"`
+	Since     string      `json:"since"`
+	Reason    string      `json:"reason"`
+	Message   string      `json:"message"`
+	LastLogs  *podLogTail `json:"lastLogs,omitempty"`
 }
 
 // shapeIssues post-processes GET .../issues's {"pending":[...],"failed":[...],"nodesNotReady":[...]}
@@ -517,7 +554,10 @@ type issueItemShape struct {
 // few examples. limit/since additionally cap/filter each section, adding
 // matching *Total counts — applied after the summary is computed, so the
 // summary always reflects the true total.
-func shapeIssues(body []byte, limit int, since string) []byte {
+//
+// attachLogs, when set, runs over the failed section after it's capped, so
+// it only pays for the pods actually returned.
+func shapeIssues(body []byte, limit int, since string, attachLogs func([]issueItemShape)) []byte {
 	var parsed struct {
 		Pending       []issueItemShape `json:"pending"`
 		Failed        []issueItemShape `json:"failed"`
@@ -551,6 +591,9 @@ func shapeIssues(body []byte, limit int, since string) []byte {
 		out.Failed = truncateIssues(parsed.Failed, limit, since)
 		out.NodesNotReady = truncateIssues(parsed.NodesNotReady, limit, since)
 		out.PendingTotal, out.FailedTotal, out.NodesNotReadyTotal = &pendingTotal, &failedTotal, &nodesTotal
+	}
+	if attachLogs != nil {
+		attachLogs(out.Failed)
 	}
 	marshaled, err := json.Marshal(out)
 	if err != nil {

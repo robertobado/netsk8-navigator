@@ -99,7 +99,7 @@ describe('MCPControls', () => {
 
     await user.click(screen.getByRole('switch', { name: 'Servidor MCP' }))
 
-    expect(gate()).toEqual({ enabled: true, allowWrite: false, readOnlyContexts: [], readDisabledContexts: [] })
+    expect(gate()).toEqual({ enabled: true, allowWrite: false, readOnlyContexts: [], readDisabledContexts: [], contextAliases: {} })
     expect(screen.getByText(`${window.location.origin}/mcp`)).toBeInTheDocument()
     expect(screen.getByText('Permitir escrita')).toBeInTheDocument()
     await waitFor(() => expect(mcpTokenMock).toHaveBeenCalled())

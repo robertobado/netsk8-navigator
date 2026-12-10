@@ -387,15 +387,24 @@ with MCP annotations (`readOnlyHint`/`destructiveHint`/`idempotentHint`)
 so a client can tell read from write without guessing, and `context`
 arguments are constrained to your kubeconfig's actual context names — a
 typo is rejected immediately as a schema-validation error instead of
-round-tripping through a failed API call. `list_pods`, `list_resources`,
+round-tripping through a failed API call. `list_contexts` also says what the
+kubeconfig knows about each cloud cluster (provider, AWS account or GCP
+project, region, cluster name, EKS ARN, AWS profile — read locally, never
+by calling the cloud) and gives each a short alias that every tool accepts
+in place of the context name: derived from the cluster name, or set by hand
+in the kubeconfig manager. `get_overview` and `get_issues` take `contexts`
+to compare up to 10 clusters in one call. `list_pods`, `list_resources`,
 and `get_issues` accept an optional `limit` (and `since` on the two that
 have a meaningful timestamp to filter on) to keep responses small on a
 busy cluster; `list_pods`/`list_resources`/`list_crd_resources` also take
 server-side `labelSelector` and `fieldSelector` (e.g.
-`status.phase=Running`, `spec.nodeName=…`), and `list_pods` a `compact`
+`status.phase=Running`, `spec.nodeName=…`), `fields` (jq paths such as
+`.spec.csi.volumeHandle`, read from each full object into the row — no
+manifest read per item), and `list_pods` a `compact`
 flag that drops per-pod detail — combine these when an unfiltered list
 would blow the token budget. `get_issues` always includes a `summary`
-grouping every issue by cause, computed before any truncation. On top of
+grouping every issue by cause, computed before any truncation, and with
+`withLogs` the last lines of each failed pod's crashed container. On top of
 that, **every read tool takes an optional `filter`** applied server-side
 before the response is sent, so the agent never spends tokens receiving a
 payload just to discard most of it: `jq` (a full [gojq](https://github.com/itchyny/gojq)
@@ -413,7 +422,8 @@ with `kind` every pod behind a deployment, statefulset, daemonset, replicaset,
 job or service at once (`kubectl logs deploy/NAME`; lines are merged by time
 and prefixed `[pod/container]`), with `since` (`30m`, `2h`, `1d` or an
 RFC3339 time), `previous` for a crashed container, all containers by default,
-and `hideTimestamps`. `get_manifest` and `get_crd_manifest` return
+and `hideTimestamps`; `countPerPod` with `filter.grep` answers "which replica
+is logging this" as a count per pod/container (`\b401\b` for a whole word). `get_manifest` and `get_crd_manifest` return
 the YAML itself (not a JSON-wrapped string), so `jq` reaches the document
 (`.spec.template.spec.containers[].resources`) and `head`/`tail`/`grep` work
 per line; `get_resource_detail` is only a display summary, so use the manifest

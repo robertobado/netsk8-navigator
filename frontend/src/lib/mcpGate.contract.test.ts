@@ -70,11 +70,25 @@ describe('mcpGate.ts against the real backend', () => {
     const { result } = renderHook(() => useMcpGate())
 
     await act(() => setMcpGate({ enabled: true, allowWrite: true }))
-    expect(result.current).toEqual({ enabled: true, allowWrite: true, readOnlyContexts: [], readDisabledContexts: [] })
+    expect(result.current).toEqual({ enabled: true, allowWrite: true, readOnlyContexts: [], readDisabledContexts: [], contextAliases: {} })
 
     // A second, independent patch merges onto the first instead of replacing it.
     await act(() => setMcpGate({ readOnlyContexts: ['prod'] }))
-    expect(result.current).toEqual({ enabled: true, allowWrite: true, readOnlyContexts: ['prod'], readDisabledContexts: [] })
+    expect(result.current).toEqual({ enabled: true, allowWrite: true, readOnlyContexts: ['prod'], readDisabledContexts: [], contextAliases: {} })
+  })
+
+  it('merges context aliases per key, and "" clears one', async () => {
+    const { setMcpGate, useMcpGate } = await import('./mcpGate')
+    const { result } = renderHook(() => useMcpGate())
+
+    await act(() => setMcpGate({ contextAliases: { a: 'alpha', b: 'beta' } }))
+    await act(() => setMcpGate({ contextAliases: { a: '' } }))
+    expect(result.current.contextAliases).toEqual({ b: 'beta' })
+
+    // Two contexts can't share an alias: a real 400, local state untouched.
+    await expect(setMcpGate({ contextAliases: { c: 'BETA' } })).rejects.toThrow('400')
+    expect(result.current.contextAliases).toEqual({ b: 'beta' })
+    await act(() => setMcpGate({ contextAliases: { b: '' } }))
   })
 
   it('enforces the enabled/allowWrite invariant on the real, persisted bytes', async () => {
