@@ -372,10 +372,14 @@ The trade-off between the two: stdio has no shared cache with the GUI
 (each client spawns its own process), HTTP depends on the app already
 running. Both stay available — use whichever fits.
 
-**Tools:** 16 read tools (list contexts/namespaces/nodes/pods/resources,
+**Tools:** 18 read tools (list contexts/namespaces/nodes/pods/resources,
 get resource detail/manifest/logs/overview/issues, list CRD
-kinds/resources and get CRD detail/manifest, plus `get_events` and
-`get_usage` — the `kubectl events` / `kubectl top` equivalents) plus 6 write tools (apply
+kinds/resources and get CRD detail/manifest, `get_events` and
+`get_usage` — the `kubectl events` / `kubectl top` equivalents — plus
+`can_i`, a batched `kubectl auth can-i` that also says whether the app's own
+write gate would allow a write, and `find_references`, which lists the
+workloads using a Secret or ConfigMap: what to restart after rotating it)
+plus 6 write tools (apply
 manifest, delete resource, scale, restart rollout, and apply/delete for
 custom-resource instances), every one a thin
 adapter over the same REST handlers the UI itself uses. Each is tagged
@@ -399,8 +403,10 @@ program — `.items[] | {name, phase: .status}`, `.items | length`, `select(…)
 for a YAML manifest the document is parsed to JSON, filtered, then
 re-emitted as YAML), `grep`/`grepV` (RE2 line filters, with `ignoreCase` for
 `grep -i` and `context` for `grep -C N`), `count` (`grep -c`), `head`/`tail`,
-`maxLineLength` (`cut -c1-N`), and `maxBytes` (a hard cap that cuts at a line
-boundary and appends a truncation marker). They run in that order and compose
+`maxLineLength` (`cut -c1-N`), `maxBytes` (a cap that cuts at a line
+boundary and appends a truncation marker; 200 KB when unset) and `raw`
+(`jq -r`). On a list result without `jq`, the line filters act per item. Namespace
+arguments accept `"all"` for every namespace. They run in that order and compose
 with the `limit`/selector options above — so `kubectl logs … | grep -i … |
 tail -20 | cut -c1-260` is one `get_logs` call. `get_logs` reads one pod, or
 with `kind` every pod behind a deployment, statefulset, daemonset, replicaset,

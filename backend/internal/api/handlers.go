@@ -204,6 +204,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/contexts/{ctx}/consumers/{kind}/{namespace}/{name}", s.handleConsumers)
 	mux.HandleFunc("GET /api/contexts/{ctx}/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/contexts/{ctx}/issues", s.handleIssues)
+	mux.HandleFunc("GET /api/contexts/{ctx}/references/{kind}/{namespace}/{name}", s.handleReferences)
+	mux.HandleFunc("POST /api/contexts/{ctx}/cani", s.handleCanI)
 	mux.HandleFunc("GET /api/contexts/{ctx}/routekinds", s.handleRouteKinds)
 	mux.HandleFunc("GET /api/contexts/{ctx}/crdkinds", s.handleCRDKinds)
 	mux.HandleFunc("GET /api/contexts/{ctx}/crd/{group}/{version}/{resource}", s.handleCRDList)

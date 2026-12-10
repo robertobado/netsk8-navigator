@@ -29,6 +29,7 @@ const mcpInstructions = "Always call list_contexts first and use one of the retu
 	"To triage what's wrong in a cluster, start with get_issues rather than listing pods yourself; get_events (like kubectl events) and get_usage (like kubectl top) explain why. " +
 	"get_resource_detail is a summary meant for display, not the full object — for limits/requests, env, volumes, probes or hostNetwork read get_manifest with a jq filter, e.g. `.spec.template.spec.containers[] | {name, resources}`. " +
 	"In list results `age` is relative (\"3d\") and `created` is the absolute RFC3339 time. " +
+	"can_i answers whether this context may do something before you try it; after rotating a Secret or ConfigMap, find_references lists what to restart. " +
 	"The write tools (apply_*, delete_*, scale_resource, restart_rollout) are refused unless the user turned on 'Allow write' in the app's MCP panel, and can be pinned read-only per context; every read tool works regardless."
 
 // buildMCPServer registers every tool exactly once against a single
@@ -43,6 +44,7 @@ func (s *Server) buildMCPServer() *mcp.Server {
 	contexts := contextNames(s.mgr.Contexts())
 	registerReadTools(srv, s, contexts)
 	registerObserveTools(srv, s, contexts)
+	registerAccessTools(srv, s, contexts)
 	registerWriteTools(srv, s, contexts)
 	return srv
 }
