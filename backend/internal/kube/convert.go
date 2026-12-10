@@ -453,7 +453,54 @@ type PVView struct {
 	Status       string `json:"status"` // Available | Bound | Released | Failed
 	Claim        string `json:"claim"`
 	StorageClass string `json:"storageClass"`
-	Age          string `json:"age"`
+	// Backend is where the data actually lives — "nfs 10.0.0.190:/mnt/x",
+	// "csi smb.csi.k8s.io //srv/share", "hostPath /data" — the one thing
+	// anyone auditing volumes wants, without a manifest read per PV.
+	Backend string `json:"backend,omitempty"`
+	Age     string `json:"age"`
+}
+
+// PVBackend names a PV's volume source and its location.
+func PVBackend(p *corev1.PersistentVolume) string {
+	src := p.Spec.PersistentVolumeSource
+	join := func(parts ...string) string {
+		var out []string
+		for _, s := range parts {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	switch {
+	case src.CSI != nil:
+		return join("csi", src.CSI.Driver, src.CSI.VolumeHandle)
+	case src.NFS != nil:
+		return join("nfs", src.NFS.Server+":"+src.NFS.Path)
+	case src.HostPath != nil:
+		return join("hostPath", src.HostPath.Path)
+	case src.Local != nil:
+		return join("local", src.Local.Path)
+	case src.ISCSI != nil:
+		return join("iscsi", src.ISCSI.TargetPortal, src.ISCSI.IQN, fmt.Sprintf("lun %d", src.ISCSI.Lun))
+	case src.RBD != nil:
+		return join("rbd", src.RBD.RBDPool+"/"+src.RBD.RBDImage)
+	case src.CephFS != nil:
+		return join("cephfs", strings.Join(src.CephFS.Monitors, ","), src.CephFS.Path)
+	case src.FC != nil:
+		return join("fc", strings.Join(src.FC.TargetWWNs, ","), strings.Join(src.FC.WWIDs, ","))
+	case src.AWSElasticBlockStore != nil:
+		return join("awsElasticBlockStore", src.AWSElasticBlockStore.VolumeID)
+	case src.GCEPersistentDisk != nil:
+		return join("gcePersistentDisk", src.GCEPersistentDisk.PDName)
+	case src.AzureDisk != nil:
+		return join("azureDisk", src.AzureDisk.DiskName)
+	case src.AzureFile != nil:
+		return join("azureFile", src.AzureFile.ShareName)
+	case src.Glusterfs != nil:
+		return join("glusterfs", src.Glusterfs.EndpointsName, src.Glusterfs.Path)
+	}
+	return ""
 }
 
 func ToPVView(p *corev1.PersistentVolume) PVView {
@@ -473,6 +520,7 @@ func ToPVView(p *corev1.PersistentVolume) PVView {
 		Status:       string(p.Status.Phase),
 		Claim:        claim,
 		StorageClass: p.Spec.StorageClassName,
+		Backend:      PVBackend(p),
 		Age:          formatAge(p.CreationTimestamp.Time),
 	}
 }

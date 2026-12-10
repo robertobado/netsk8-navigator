@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -59,7 +61,7 @@ func registerWriteTools(srv *mcp.Server, s *Server, contexts []string) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "delete_resource",
-		Description: "Delete a resource by kind/namespace/name. Irreversible for most kinds. Supports the same switches as `kubectl delete`: " +
+		Description: "Delete a resource by kind/namespace/name — or several of one kind at once with names (up to 20, all checked to exist first). Irreversible for most kinds. Supports the same switches as `kubectl delete`: " +
 			"cascade (background/foreground/orphan), gracePeriodSeconds, force, dryRun, and ignoreNotFound. Requires write access to be enabled.",
 		Annotations: annotations(true, false),
 		InputSchema: contextInputSchema[deleteResourceArgs](contexts),
@@ -67,9 +69,13 @@ func registerWriteTools(srv *mcp.Server, s *Server, contexts []string) {
 		if err := s.writeBlockedFor(args.Context); err != nil {
 			return nil, nil, err
 		}
-		path := fmt.Sprintf("/api/contexts/%s/manifest/%s/%s/%s",
-			url.PathEscape(args.Context), url.PathEscape(normalizeKindSlug(args.Kind)), url.PathEscape(pathNamespace(args.Namespace)), url.PathEscape(args.Name))
-		return toolResult(s.callREST(ctx, "DELETE", withDeleteQuery(path, args.Cascade, args.GracePeriodSeconds, args.Force, args.DryRun, args.IgnoreNotFound), nil))
+		if len(args.Names) > 0 {
+			return s.deleteMany(ctx, args)
+		}
+		if args.Name == "" {
+			return nil, nil, fmt.Errorf("name is required (or names, to delete several)")
+		}
+		return toolResult(s.callREST(ctx, "DELETE", withDeleteQuery(s.manifestPath(args, args.Name), args.Cascade, args.GracePeriodSeconds, args.Force, args.DryRun, args.IgnoreNotFound), nil))
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -206,15 +212,16 @@ type applyManifestArgs struct {
 }
 
 type deleteResourceArgs struct {
-	Context            string `json:"context" jsonschema:"kubeconfig context name"`
-	Kind               string `json:"kind" jsonschema:"manifest kind slug, e.g. pod, deployment, service, configmap, node, namespace, secret"`
-	Namespace          string `json:"namespace,omitempty" jsonschema:"resource namespace; omit for cluster-scoped kinds like node or namespace"`
-	Name               string `json:"name" jsonschema:"resource name"`
-	Cascade            string `json:"cascade,omitempty" jsonschema:"deletion propagation, like kubectl delete --cascade: background (default) deletes dependents async, foreground waits for dependents to be deleted first, orphan deletes only this object and leaves dependents behind (e.g. a Deployment's ReplicaSets/Pods keep running)"`
-	GracePeriodSeconds *int64 `json:"gracePeriodSeconds,omitempty" jsonschema:"seconds to wait for graceful termination, like kubectl delete --grace-period; omit to use the resource's own terminationGracePeriodSeconds"`
-	Force              bool   `json:"force,omitempty" jsonschema:"skip graceful termination and delete immediately, like kubectl delete --force --grace-period=0; use with care"`
-	IgnoreNotFound     bool   `json:"ignoreNotFound,omitempty" jsonschema:"treat 'already gone' as success instead of an error, like kubectl delete --ignore-not-found; useful for idempotent cleanup"`
-	DryRun             bool   `json:"dryRun,omitempty" jsonschema:"validate the delete server-side without actually removing anything, like kubectl delete --dry-run=server"`
+	Context            string   `json:"context" jsonschema:"kubeconfig context name"`
+	Kind               string   `json:"kind" jsonschema:"manifest kind slug, e.g. pod, deployment, service, configmap, node, namespace, secret"`
+	Namespace          string   `json:"namespace,omitempty" jsonschema:"resource namespace; omit for cluster-scoped kinds like node or namespace"`
+	Name               string   `json:"name,omitempty" jsonschema:"resource name"`
+	Names              []string `json:"names,omitempty" jsonschema:"instead of name: up to 20 names of the same kind in the same namespace, deleted one by one. All must exist (unless ignoreNotFound) or nothing is deleted; the answer lists the outcome per name. There is deliberately no selector form"`
+	Cascade            string   `json:"cascade,omitempty" jsonschema:"deletion propagation, like kubectl delete --cascade: background (default) deletes dependents async, foreground waits for dependents to be deleted first, orphan deletes only this object and leaves dependents behind (e.g. a Deployment's ReplicaSets/Pods keep running)"`
+	GracePeriodSeconds *int64   `json:"gracePeriodSeconds,omitempty" jsonschema:"seconds to wait for graceful termination, like kubectl delete --grace-period; omit to use the resource's own terminationGracePeriodSeconds"`
+	Force              bool     `json:"force,omitempty" jsonschema:"skip graceful termination and delete immediately, like kubectl delete --force --grace-period=0; use with care"`
+	IgnoreNotFound     bool     `json:"ignoreNotFound,omitempty" jsonschema:"treat 'already gone' as success instead of an error, like kubectl delete --ignore-not-found; useful for idempotent cleanup"`
+	DryRun             bool     `json:"dryRun,omitempty" jsonschema:"validate the delete server-side without actually removing anything, like kubectl delete --dry-run=server"`
 }
 
 type applyCRDManifestArgs struct {
@@ -257,4 +264,74 @@ type scaleResourceArgs struct {
 	Name      string `json:"name" jsonschema:"resource name"`
 	Replicas  int32  `json:"replicas" jsonschema:"desired replica count, >= 0"`
 	DryRun    bool   `json:"dryRun,omitempty" jsonschema:"validate server-side without actually scaling, like kubectl scale --dry-run=server"`
+}
+
+func (s *Server) manifestPath(args deleteResourceArgs, name string) string {
+	return fmt.Sprintf("/api/contexts/%s/manifest/%s/%s/%s",
+		url.PathEscape(args.Context), url.PathEscape(normalizeKindSlug(args.Kind)), url.PathEscape(pathNamespace(args.Namespace)), url.PathEscape(name))
+}
+
+const maxBatchDeletes = 20
+
+type batchDeleteOutcome struct {
+	Name   string `json:"name"`
+	Result string `json:"result"` // deleted | not found | failed
+	Error  string `json:"error,omitempty"`
+}
+
+// deleteMany is delete_resource with names: every name is looked up first and
+// nothing is deleted unless all exist (ignoreNotFound skips the missing ones
+// instead), so a typo can't leave a half-done cleanup. Each delete is then
+// its own REST call — same write gate, same audit line — and a failure
+// midway doesn't stop the rest: the answer says what happened to each.
+func (s *Server) deleteMany(ctx context.Context, args deleteResourceArgs) (*mcp.CallToolResult, any, error) {
+	if args.Name != "" {
+		return nil, nil, fmt.Errorf("give name or names, not both")
+	}
+	if len(args.Names) > maxBatchDeletes {
+		return nil, nil, fmt.Errorf("at most %d names per call, got %d", maxBatchDeletes, len(args.Names))
+	}
+	seen := map[string]bool{}
+	var missing []string
+	present := make([]string, 0, len(args.Names))
+	for _, name := range args.Names {
+		if name == "" || seen[name] {
+			return nil, nil, fmt.Errorf("names must be distinct and non-empty, got %q twice or empty", name)
+		}
+		seen[name] = true
+		status, body := s.callREST(ctx, "GET", s.manifestPath(args, name), nil)
+		switch {
+		case status == http.StatusNotFound:
+			missing = append(missing, name)
+		case status < 200 || status >= 300:
+			return nil, nil, fmt.Errorf("checking %s before deleting anything (%d): %s", name, status, upstreamMessage(body))
+		default:
+			present = append(present, name)
+		}
+	}
+	if len(missing) > 0 && !args.IgnoreNotFound {
+		return nil, nil, fmt.Errorf("nothing deleted: not found in %s: %s (pass ignoreNotFound to delete the rest)", firstNonEmpty(args.Namespace, "the cluster"), strings.Join(missing, ", "))
+	}
+	out := struct {
+		Deleted int                  `json:"deleted"`
+		DryRun  bool                 `json:"dryRun,omitempty"`
+		Results []batchDeleteOutcome `json:"results"`
+	}{DryRun: args.DryRun}
+	for _, name := range missing {
+		out.Results = append(out.Results, batchDeleteOutcome{Name: name, Result: "not found"})
+	}
+	for _, name := range present {
+		status, body := s.callREST(ctx, "DELETE", withDeleteQuery(s.manifestPath(args, name), args.Cascade, args.GracePeriodSeconds, args.Force, args.DryRun, args.IgnoreNotFound), nil)
+		if status < 200 || status >= 300 {
+			out.Results = append(out.Results, batchDeleteOutcome{Name: name, Result: "failed", Error: upstreamMessage(body)})
+			continue
+		}
+		out.Deleted++
+		out.Results = append(out.Results, batchDeleteOutcome{Name: name, Result: "deleted"})
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	return toolResult(http.StatusOK, body)
 }

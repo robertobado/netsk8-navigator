@@ -254,3 +254,20 @@ func TestToCronJobView(t *testing.T) {
 		t.Errorf("got %+v", v)
 	}
 }
+
+func TestPVBackend(t *testing.T) {
+	cases := map[string]corev1.PersistentVolumeSource{
+		"csi smb.csi.k8s.io //nas/share#pv1": {CSI: &corev1.CSIPersistentVolumeSource{Driver: "smb.csi.k8s.io", VolumeHandle: "//nas/share#pv1"}},
+		"nfs 10.0.0.190:/mnt/tank/media":     {NFS: &corev1.NFSVolumeSource{Server: "10.0.0.190", Path: "/mnt/tank/media"}},
+		"hostPath /data":                     {HostPath: &corev1.HostPathVolumeSource{Path: "/data"}},
+		"local /mnt/disk1":                   {Local: &corev1.LocalVolumeSource{Path: "/mnt/disk1"}},
+		"iscsi 10.0.0.5:3260 iqn.x lun 2":    {ISCSI: &corev1.ISCSIPersistentVolumeSource{TargetPortal: "10.0.0.5:3260", IQN: "iqn.x", Lun: 2}},
+		"":                                   {},
+	}
+	for want, src := range cases {
+		p := &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: src}}
+		if got := ToPVView(p).Backend; got != want {
+			t.Errorf("backend = %q, want %q", got, want)
+		}
+	}
+}

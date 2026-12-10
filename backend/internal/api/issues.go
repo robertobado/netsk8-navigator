@@ -12,11 +12,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/robertobado/netsk8-navigator/backend/internal/kube"
 )
 
 // issueItem is one unhealthy resource surfaced in an overview carousel.
 type issueItem struct {
-	Kind       string   `json:"kind"` // pod | node
+	Kind       string   `json:"kind"` // pod | node | pv
 	Namespace  string   `json:"namespace,omitempty"`
 	Name       string   `json:"name"`
 	Since      string   `json:"since"` // when it entered the state (RFC3339)
@@ -39,16 +41,19 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request) {
 
 	pending, failed := collectPodIssues(ctx, client)
 	nodesNotReady := collectNodeIssues(ctx, client)
+	volumes := collectVolumeIssues(ctx, client, time.Now())
 
 	// Most recent first (RFC3339 sorts chronologically as strings).
 	sortBySinceDesc(pending)
 	sortBySinceDesc(failed)
 	sortBySinceDesc(nodesNotReady)
+	sortBySinceDesc(volumes)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pending":       pending,
 		"failed":        failed,
 		"nodesNotReady": nodesNotReady,
+		"volumes":       volumes,
 	})
 }
 
@@ -412,4 +417,103 @@ func crashedContainer(p *corev1.Pod) (name string, previous, ok bool) {
 		}
 	}
 	return "", false, false
+}
+
+// releasedPVGrace is how long a Released PV may sit before it's an issue:
+// long enough for a migration or a manual rebind, short enough that a
+// leftover from months ago doesn't go unnoticed.
+const releasedPVGrace = 7 * 24 * time.Hour
+
+// collectVolumeIssues flags the PersistentVolumes nobody is going to clean
+// up on their own: Failed ones, Released ones past releasedPVGrace (or of
+// unknown age, on a cluster without status.lastPhaseTransitionTime), and any
+// whose CSI driver is gone from the cluster — those can never be mounted or
+// reclaimed again. The driver check only runs when both CSIDrivers and
+// CSINodes could be listed, so missing RBAC never reads as a missing driver.
+func collectVolumeIssues(ctx context.Context, client kubernetes.Interface, now time.Time) []issueItem {
+	out := []issueItem{}
+	pvs, err := client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return out
+	}
+	drivers := installedCSIDrivers(ctx, client)
+	for i := range pvs.Items {
+		if it, ok := volumeIssue(&pvs.Items[i], drivers, now); ok {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func volumeIssue(pv *corev1.PersistentVolume, drivers map[string]bool, now time.Time) (issueItem, bool) {
+	if pv.DeletionTimestamp != nil {
+		return issueItem{}, false
+	}
+	since := pv.CreationTimestamp.Time
+	if t := pv.Status.LastPhaseTransitionTime; t != nil {
+		since = t.Time
+	}
+	detail := []string{}
+	if b := kube.PVBackend(pv); b != "" {
+		detail = append(detail, b)
+	}
+	if pv.Spec.ClaimRef != nil {
+		detail = append(detail, "was "+pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name)
+	}
+	item := issueItem{Kind: "pv", Name: pv.Name, Since: rfc3339(since)}
+	reason := ""
+	if csi := pv.Spec.CSI; csi != nil && drivers != nil && !drivers[csi.Driver] {
+		reason = "CSIDriverMissing"
+		detail = append([]string{fmt.Sprintf("CSI driver %s is not installed, so this volume can't be mounted or reclaimed", csi.Driver)}, detail...)
+	}
+	switch pv.Status.Phase {
+	case corev1.VolumeFailed:
+		if reason == "" {
+			reason = "VolumeFailed"
+		}
+		if pv.Status.Message != "" {
+			detail = append([]string{pv.Status.Message}, detail...)
+		}
+	case corev1.VolumeReleased:
+		known := pv.Status.LastPhaseTransitionTime != nil
+		if reason == "" && known && now.Sub(since) < releasedPVGrace {
+			return issueItem{}, false
+		}
+		if reason == "" {
+			reason = "Released"
+		}
+		when := "for an unknown time"
+		if known {
+			when = "for " + compactAge(now.Sub(since))
+		}
+		detail = append(detail, fmt.Sprintf("released %s, reclaim %s", when, pv.Spec.PersistentVolumeReclaimPolicy))
+	}
+	if reason == "" {
+		return issueItem{}, false
+	}
+	item.Reason, item.Message = reason, strings.Join(detail, "; ")
+	return item, true
+}
+
+// installedCSIDrivers is every driver registered as a CSIDriver object or on
+// any node's CSINode — or nil when either list fails (no RBAC, old API).
+func installedCSIDrivers(ctx context.Context, client kubernetes.Interface) map[string]bool {
+	objs, err := client.StorageV1().CSIDrivers().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	nodes, err := client.StorageV1().CSINodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, d := range objs.Items {
+		out[d.Name] = true
+	}
+	for _, n := range nodes.Items {
+		for _, d := range n.Spec.Drivers {
+			out[d.Name] = true
+		}
+	}
+	return out
 }

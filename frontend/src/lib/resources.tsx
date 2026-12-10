@@ -295,6 +295,14 @@ const pvCols = [
   pvc.accessor('reclaim', { header: 'Reclaim', cell: (c) => muted(c.getValue()) }),
   pvc.accessor('claim', { header: 'Claim', cell: (c) => muted(c.getValue()) }),
   pvc.accessor('storageClass', { header: 'StorageClass', cell: (c) => muted(c.getValue()) }),
+  pvc.accessor('backend', {
+    header: 'Backend',
+    cell: (c) => (
+      <span className="block max-w-72 truncate font-mono text-xs text-muted-foreground" title={c.getValue()}>
+        {c.getValue() || '—'}
+      </span>
+    ),
+  }),
   pvc.accessor('age', { header: 'Age', cell: (c) => ageCell(c.getValue()), sortFn: ageSort }),
 ] as ColumnDef<never, unknown>[]
 

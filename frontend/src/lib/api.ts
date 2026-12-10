@@ -240,7 +240,7 @@ export interface EventView {
 }
 
 export interface IssueItem {
-  kind: 'pod' | 'node'
+  kind: 'pod' | 'node' | 'pv'
   namespace?: string
   name: string
   since: string // when it entered the state (RFC3339)
@@ -252,6 +252,9 @@ export interface Issues {
   pending: IssueItem[]
   failed: IssueItem[]
   nodesNotReady: IssueItem[]
+  // PVs nobody will clean up: Released past a week, Failed, or whose CSI
+  // driver is gone. Optional so an older backend's feed still parses.
+  volumes?: IssueItem[]
 }
 
 // The minimal addressing shape shared by every generic-CRD endpoint.
@@ -368,6 +371,7 @@ export interface PV {
   status: string
   claim: string
   storageClass: string
+  backend?: string // where the data lives: "nfs host:/path", "csi driver handle", "hostPath /dir"
   age: string
 }
 export interface StorageClass {

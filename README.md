@@ -404,7 +404,14 @@ manifest read per item), and `list_pods` a `compact`
 flag that drops per-pod detail — combine these when an unfiltered list
 would blow the token budget. `get_issues` always includes a `summary`
 grouping every issue by cause, computed before any truncation, and with
-`withLogs` the last lines of each failed pod's crashed container. On top of
+`withLogs` the last lines of each failed pod's crashed container. The
+issues feed (MCP and the overview page alike) also flags PersistentVolumes
+nobody will clean up: Released for over a week, Failed, or backed by a CSI
+driver that's no longer installed; and PV rows carry their `backend`
+(`nfs server:/path`, `csi driver volumeHandle`, `hostPath /dir`).
+`delete_resource` takes `names` (up to 20 of one kind) to delete several at
+once: all must exist or nothing is deleted, and the answer lists the
+outcome per name — there is deliberately no selector form. On top of
 that, **every read tool takes an optional `filter`** applied server-side
 before the response is sent, so the agent never spends tokens receiving a
 payload just to discard most of it: `jq` (a full [gojq](https://github.com/itchyny/gojq)

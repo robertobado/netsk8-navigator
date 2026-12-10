@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
@@ -341,5 +343,79 @@ func TestCrashedContainer(t *testing.T) {
 	}}
 	if name, prev, ok := crashedContainer(initFailed); !ok || name != "init" || prev {
 		t.Errorf("got %s previous=%v ok=%v, want the failed init container", name, prev, ok)
+	}
+}
+
+func TestVolumeIssues(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *metav1.Time { tm := metav1.NewTime(now.Add(-d)); return &tm }
+	pv := func(name string, phase corev1.PersistentVolumePhase, transition *metav1.Time, src corev1.PersistentVolumeSource) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.NewTime(now.Add(-400 * 24 * time.Hour))},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource:        src,
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+				ClaimRef:                      &corev1.ObjectReference{Namespace: "media", Name: "old-data"},
+			},
+			Status: corev1.PersistentVolumeStatus{Phase: phase, LastPhaseTransitionTime: transition},
+		}
+	}
+	nfs := corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: "10.0.0.190", Path: "/mnt/a"}}
+	smb := corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "smb.csi.k8s.io", VolumeHandle: "//nas/a"}}
+	nfsCSI := corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "nfs.csi.k8s.io", VolumeHandle: "h"}}
+	installed := map[string]bool{"nfs.csi.k8s.io": true}
+
+	cases := []struct {
+		name, wantReason, wantIn string
+		pv                       *corev1.PersistentVolume
+		drivers                  map[string]bool
+	}{
+		{"released long ago", "Released", "released for 196d, reclaim Retain", pv("a", corev1.VolumeReleased, at(196*24*time.Hour), nfs), installed},
+		{"released yesterday is still fine", "", "", pv("b", corev1.VolumeReleased, at(24*time.Hour), nfs), installed},
+		{"released, age unknown", "Released", "released for an unknown time", pv("c", corev1.VolumeReleased, nil, nfs), installed},
+		{"released yesterday, driver gone", "CSIDriverMissing", "CSI driver smb.csi.k8s.io is not installed", pv("d", corev1.VolumeReleased, at(24*time.Hour), smb), installed},
+		{"bound, driver gone", "CSIDriverMissing", "was media/old-data", pv("e", corev1.VolumeBound, nil, smb), installed},
+		{"bound, driver present", "", "", pv("f", corev1.VolumeBound, nil, nfsCSI), installed},
+		{"driver list unreadable: no guess", "", "", pv("g", corev1.VolumeBound, nil, smb), nil},
+		{"failed", "VolumeFailed", "nfs 10.0.0.190:/mnt/a", pv("h", corev1.VolumeFailed, nil, nfs), installed},
+	}
+	for _, tc := range cases {
+		it, ok := volumeIssue(tc.pv, tc.drivers, now)
+		if tc.wantReason == "" {
+			if ok {
+				t.Errorf("%s: flagged as %+v", tc.name, it)
+			}
+			continue
+		}
+		if !ok || it.Reason != tc.wantReason || it.Kind != "pv" || !strings.Contains(it.Message, tc.wantIn) {
+			t.Errorf("%s: got %+v (ok=%v), want reason %s with %q", tc.name, it, ok, tc.wantReason, tc.wantIn)
+		}
+	}
+}
+
+// End to end: the feed lists the leftover PV, with the drivers read from
+// CSIDriver objects and CSINodes.
+func TestHandleIssues_Volumes(t *testing.T) {
+	gone := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-smb"},
+		Spec:       corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "smb.csi.k8s.io", VolumeHandle: "//nas/a"}}},
+		Status:     corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
+	}
+	viaNode := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-nfs"},
+		Spec:       corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "nfs.csi.k8s.io", VolumeHandle: "h"}}},
+		Status:     corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
+	}
+	node := &storagev1.CSINode{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{Name: "nfs.csi.k8s.io", NodeID: "n1"}}}}
+	s := newTestServer(t, gone, viaNode, node)
+	rec := doRequest(t, s, http.MethodGet, "/api/contexts/test/issues", "")
+	var got struct {
+		Volumes []issueItem `json:"volumes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Volumes) != 1 || got.Volumes[0].Name != "pv-smb" || got.Volumes[0].Reason != "CSIDriverMissing" {
+		t.Errorf("volumes = %+v", got.Volumes)
 	}
 }

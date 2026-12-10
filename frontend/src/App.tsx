@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, Boxes, CircleAlert, CircleDot, Layers, Menu, Server, Settings2 } from 'lucide-react'
+import { Activity, Boxes, CircleAlert, CircleDot, Disc3, Layers, Menu, Server, Settings2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useLivePods } from '@/lib/useLivePods'
 import { cn, shortContext } from '@/lib/utils'
@@ -378,8 +378,10 @@ function OverviewPanel({
 
   const openItem = (it: IssueItem) => {
     if (it.kind === 'node') setNodeTarget({ kind: 'node', namespace: '', name: it.name, editable: false })
+    else if (it.kind === 'pv') setNodeTarget({ kind: 'pv', namespace: '', name: it.name, editable: false })
     else setPod(issueToPod(it))
   }
+  const volumeIssues = issues?.volumes ?? []
 
   return (
     <>
@@ -399,13 +401,14 @@ function OverviewPanel({
       </div>
 
       {/* 3) Carousels — one panel per issue category that has items. */}
-      {!!(issues && issues.nodesNotReady.length + issues.pending.length + issues.failed.length > 0) && (
+      {!!(issues && issues.nodesNotReady.length + issues.pending.length + issues.failed.length + volumeIssues.length > 0) && (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {issues.nodesNotReady.length > 0 && (
             <IssueCarousel title={t('Not-ready nodes')} icon={Server} items={issues.nodesNotReady} tone="err" onOpen={openItem} />
           )}
           {issues.pending.length > 0 && <IssueCarousel title="Pending" icon={CircleDot} items={issues.pending} tone="warn" onOpen={openItem} />}
           {issues.failed.length > 0 && <IssueCarousel title="Failed" icon={CircleAlert} items={issues.failed} tone="err" onOpen={openItem} />}
+          {volumeIssues.length > 0 && <IssueCarousel title={t('Volumes')} icon={Disc3} items={volumeIssues} tone="warn" onOpen={openItem} />}
         </div>
       )}
 

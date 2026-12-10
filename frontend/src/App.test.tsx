@@ -160,6 +160,21 @@ describe('App', () => {
     expect(screen.getByTestId('metrics-section-stub')).toBeInTheDocument()
   })
 
+  it('shows leftover volumes from the issues feed in their own carousel', async () => {
+    localStorage.setItem('netsk8s.ctx', 'prod')
+    contextsMock.mockResolvedValue([ctxInfo({ name: 'prod', current: true })])
+    overviewMock.mockResolvedValue(overview({ nodes: 1, readyNodes: 1 }))
+    issuesMock.mockResolvedValue({
+      ...emptyIssues,
+      volumes: [
+        { kind: 'pv', name: 'pv-smb', since: '2026-06-01T00:00:00Z', reason: 'CSIDriverMissing', message: 'CSI driver smb.csi.k8s.io is not installed' },
+      ],
+    })
+    renderApp()
+    expect(await screen.findByText('pv-smb')).toBeInTheDocument()
+    expect(screen.getByText('Volumes')).toBeInTheDocument()
+  })
+
   it('switches to the pods view when the hash is #pods', async () => {
     localStorage.setItem('netsk8s.ctx', 'prod')
     window.location.hash = '#pods'

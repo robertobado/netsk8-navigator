@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -713,5 +715,71 @@ func TestMCPCRDWriteTools_DeleteSwitches(t *testing.T) {
 	}
 	if n := widgetCount(t, h.s); n != 0 {
 		t.Errorf("widget survived a real delete: %d remain", n)
+	}
+}
+
+// delete_resource with names: all-or-nothing on existence, one REST delete
+// per name, and a per-name outcome — including one that fails midway.
+func TestMCPDeleteResource_Names(t *testing.T) {
+	cm := func(name string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prod"}}
+	}
+	s := newTestServer(t, cm("a"), cm("b"), cm("c"))
+	fakeDynamic(t, s).PrependReactor("delete", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.(ktesting.DeleteActionImpl).GetName() == "c" { //nolint:forcetypeassert // registered for deletes only
+			return true, nil, errors.New("admission webhook denied it")
+		}
+		return false, nil, nil
+	})
+	putGate(t, s, `{"enabled":true,"allowWrite":true}`)
+	session := mcpConnect(t, s)
+	remaining := func() int {
+		rec := doRequest(t, s, "GET", "/api/contexts/test/resources/configmaps?namespace=prod", "")
+		var out []map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return len(out)
+	}
+	call := func(extra map[string]any) (string, bool) {
+		args := map[string]any{"context": "test", "kind": "configmap", "namespace": "prod"}
+		for k, v := range extra {
+			args[k] = v
+		}
+		return toolText(t, session, "delete_resource", args)
+	}
+
+	if text, isErr := call(map[string]any{"names": []string{"a", "ghost"}}); !isErr || !strings.Contains(text, "nothing deleted") || !strings.Contains(text, "ghost") {
+		t.Errorf("a missing name should abort the batch: isErr=%v %s", isErr, text)
+	}
+	if remaining() != 3 {
+		t.Fatal("the aborted batch deleted something")
+	}
+	for _, bad := range []map[string]any{
+		{"names": []string{"a", "a"}},
+		{"names": []string{"a"}, "name": "b"},
+		{"names": make([]string, maxBatchDeletes+1)},
+		{},
+	} {
+		if _, isErr := call(bad); !isErr {
+			t.Errorf("%v should be refused", bad)
+		}
+	}
+
+	text, isErr := call(map[string]any{"names": []string{"a", "c", "ghost"}, "ignoreNotFound": true})
+	if isErr {
+		t.Fatal(text)
+	}
+	var got struct {
+		Deleted int                  `json:"deleted"`
+		Results []batchDeleteOutcome `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("%v: %s", err, text)
+	}
+	want := []batchDeleteOutcome{{Name: "ghost", Result: "not found"}, {Name: "a", Result: "deleted"}, {Name: "c", Result: "failed", Error: "admission webhook denied it"}}
+	if got.Deleted != 1 || len(got.Results) != 3 || got.Results[0] != want[0] || got.Results[1] != want[1] || got.Results[2].Result != "failed" || !strings.Contains(got.Results[2].Error, "denied") {
+		t.Errorf("got %+v", got)
+	}
+	if remaining() != 2 {
+		t.Errorf("want b and c left, %d remain", remaining())
 	}
 }

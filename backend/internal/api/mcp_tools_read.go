@@ -377,7 +377,7 @@ func registerGetLogsTool(srv *mcp.Server, s *Server, contexts []string) {
 func registerGetIssuesTool(srv *mcp.Server, s *Server, contexts []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_issues",
-		Description: "Get the same unhealthy-resource feed the app's overview page shows: pending pods, failed/crash-looping pods, and not-ready nodes, each with a reason and message, plus a summary grouped by cause. The best starting point for triaging what's wrong in a cluster. limit/since keep the response small on a busy cluster; the summary always reflects the true total even when the lists are capped. withLogs adds the last log lines of each failed pod's crashed container, saving a get_logs call per pod. With contexts, compares several clusters in one call.",
+		Description: "Get the same unhealthy-resource feed the app's overview page shows: pending pods, failed/crash-looping pods, not-ready nodes, and volumes nobody will clean up (PVs Released for over 7 days, Failed, or whose CSI driver is gone), each with a reason and message, plus a summary grouped by cause. The best starting point for triaging what's wrong in a cluster. limit/since keep the response small on a busy cluster; the summary always reflects the true total even when the lists are capped. withLogs adds the last log lines of each failed pod's crashed container, saving a get_logs call per pod. With contexts, compares several clusters in one call.",
 		Annotations: readOnly(),
 		InputSchema: contextInputSchema[getIssuesArgs](contexts),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getIssuesArgs) (*mcp.CallToolResult, any, error) {
@@ -562,17 +562,21 @@ func shapeIssues(body []byte, limit int, since string, attachLogs func([]issueIt
 		Pending       []issueItemShape `json:"pending"`
 		Failed        []issueItemShape `json:"failed"`
 		NodesNotReady []issueItemShape `json:"nodesNotReady"`
+		Volumes       []issueItemShape `json:"volumes"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return body
 	}
-	for _, list := range [][]issueItemShape{parsed.Pending, parsed.Failed, parsed.NodesNotReady} {
+	if parsed.Volumes == nil {
+		parsed.Volumes = []issueItemShape{}
+	}
+	for _, list := range [][]issueItemShape{parsed.Pending, parsed.Failed, parsed.NodesNotReady, parsed.Volumes} {
 		for i := range list {
 			list[i].Message = dedupeRepeatedTokens(list[i].Message)
 		}
 	}
 
-	summary := summarizeIssues(parsed.Pending, parsed.Failed, parsed.NodesNotReady)
+	summary := summarizeIssues(parsed.Pending, parsed.Failed, parsed.NodesNotReady, parsed.Volumes)
 
 	// summary leads: a reader (or a naive `grep failed`) sees the totals by
 	// cause before the per-section lists, most of which are usually empty.
@@ -581,16 +585,19 @@ func shapeIssues(body []byte, limit int, since string, attachLogs func([]issueIt
 		Pending            []issueItemShape    `json:"pending"`
 		Failed             []issueItemShape    `json:"failed"`
 		NodesNotReady      []issueItemShape    `json:"nodesNotReady"`
+		Volumes            []issueItemShape    `json:"volumes"`
 		PendingTotal       *int                `json:"pendingTotal,omitempty"`
 		FailedTotal        *int                `json:"failedTotal,omitempty"`
 		NodesNotReadyTotal *int                `json:"nodesNotReadyTotal,omitempty"`
-	}{Summary: summary, Pending: parsed.Pending, Failed: parsed.Failed, NodesNotReady: parsed.NodesNotReady}
+		VolumesTotal       *int                `json:"volumesTotal,omitempty"`
+	}{Summary: summary, Pending: parsed.Pending, Failed: parsed.Failed, NodesNotReady: parsed.NodesNotReady, Volumes: parsed.Volumes}
 	if limit > 0 || since != "" {
-		pendingTotal, failedTotal, nodesTotal := len(parsed.Pending), len(parsed.Failed), len(parsed.NodesNotReady)
+		pendingTotal, failedTotal, nodesTotal, volumesTotal := len(parsed.Pending), len(parsed.Failed), len(parsed.NodesNotReady), len(parsed.Volumes)
 		out.Pending = truncateIssues(parsed.Pending, limit, since)
 		out.Failed = truncateIssues(parsed.Failed, limit, since)
 		out.NodesNotReady = truncateIssues(parsed.NodesNotReady, limit, since)
-		out.PendingTotal, out.FailedTotal, out.NodesNotReadyTotal = &pendingTotal, &failedTotal, &nodesTotal
+		out.Volumes = truncateIssues(parsed.Volumes, limit, since)
+		out.PendingTotal, out.FailedTotal, out.NodesNotReadyTotal, out.VolumesTotal = &pendingTotal, &failedTotal, &nodesTotal, &volumesTotal
 	}
 	if attachLogs != nil {
 		attachLogs(out.Failed)
