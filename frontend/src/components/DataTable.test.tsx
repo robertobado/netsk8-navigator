@@ -177,14 +177,16 @@ describe('DataTable', () => {
   describe('virtualization', () => {
     const manyRows: Row[] = Array.from({ length: 120 }, (_, i) => ({ name: `web-${i}`, status: i % 2 === 0 ? 'Running' : 'Pending' }))
 
-    // jsdom never does real layout, so the scroll container's offsetHeight is
+    // jsdom never does real layout, so the scroll container's height is
     // always 0 — the virtualizer would then compute an empty visible range.
-    // Give it a plausible viewport height so it renders an actual window of rows.
-    let offsetHeightSpy: ReturnType<typeof vi.spyOn>
+    // Give it a plausible viewport height so it renders an actual window of
+    // rows. Both properties: virtual-core read offsetHeight up to 3.17 and
+    // clientHeight since.
+    let heightSpies: ReturnType<typeof vi.spyOn>[] = []
     beforeEach(() => {
-      offsetHeightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(600)
+      heightSpies = (['offsetHeight', 'clientHeight'] as const).map((prop) => vi.spyOn(HTMLElement.prototype, prop, 'get').mockReturnValue(600))
     })
-    afterEach(() => offsetHeightSpy.mockRestore())
+    afterEach(() => heightSpies.forEach((spy) => spy.mockRestore()))
 
     it('renders every row natively when virtualize is not set, even with many rows', () => {
       render(<DataTable title="Pods" data={manyRows} columns={columns} />)
