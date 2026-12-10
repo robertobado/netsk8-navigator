@@ -46,7 +46,7 @@
     "@types/react": "^19.3.2",
     "@types/react-dom": "^19.3.0",
     "@types/three": "0.185.1",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "^4.1.10",
     "jsdom": "^31.0.1",
     "oxlint": "^1.94.0",
