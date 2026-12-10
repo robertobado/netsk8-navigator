@@ -350,15 +350,28 @@ type SecretView struct {
 	Namespace string `json:"namespace"`
 	Type      string `json:"type"`
 	Keys      int    `json:"keys"`
-	Age       string `json:"age"`
+	// KeyNames are the data keys only, never values — like kubectl describe.
+	KeyNames []string `json:"keyNames"`
+	Age      string   `json:"age"`
 }
 
 func ToSecretView(s *corev1.Secret) SecretView {
+	names := make([]string, 0, len(s.Data)+len(s.StringData))
+	for k := range s.Data {
+		names = append(names, k)
+	}
+	for k := range s.StringData {
+		if _, dup := s.Data[k]; !dup {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
 	return SecretView{
 		Name:      s.Name,
 		Namespace: s.Namespace,
 		Type:      string(s.Type),
 		Keys:      len(s.Data) + len(s.StringData),
+		KeyNames:  names,
 		Age:       formatAge(s.CreationTimestamp.Time),
 	}
 }

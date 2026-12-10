@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -57,6 +60,7 @@ func collectPodIssues(ctx context.Context, client kubernetes.Interface) (pending
 	if err != nil {
 		return pending, failed
 	}
+	var jobs *jobOutcomes
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if p.DeletionTimestamp != nil {
@@ -72,6 +76,12 @@ func collectPodIssues(ctx context.Context, client kubernetes.Interface) (pending
 			})
 		case corev1.PodFailed:
 			reason, msg, since := failedDetail(p)
+			if jobs == nil {
+				jobs = loadJobOutcomes(ctx, client)
+			}
+			if jobs.superseded(p, since) {
+				continue
+			}
 			failed = append(failed, issueItem{
 				Kind: "pod", Namespace: p.Namespace, Name: p.Name,
 				Since: rfc3339(since), Reason: reason, Message: msg,
@@ -93,6 +103,70 @@ func collectPodIssues(ctx context.Context, client kubernetes.Interface) (pending
 		}
 	}
 	return pending, failed
+}
+
+// jobOutcomes answers whether a failed Job pod still matters. Keyed
+// "namespace/name"; built lazily, only when a failed pod turns up.
+type jobOutcomes struct {
+	complete    map[string]bool      // Job → reached Complete (a retry passed)
+	cronOf      map[string]string    // Job → owning CronJob
+	cronSuccess map[string]time.Time // CronJob → status.lastSuccessfulTime
+}
+
+func loadJobOutcomes(ctx context.Context, client kubernetes.Interface) *jobOutcomes {
+	o := &jobOutcomes{complete: map[string]bool{}, cronOf: map[string]string{}, cronSuccess: map[string]time.Time{}}
+	if list, err := client.BatchV1().Jobs("").List(ctx, metav1.ListOptions{}); err == nil {
+		for i := range list.Items {
+			j := &list.Items[i]
+			key := j.Namespace + "/" + j.Name
+			o.complete[key] = jobComplete(j)
+			for _, ref := range j.OwnerReferences {
+				if ref.Kind == "CronJob" {
+					o.cronOf[key] = ref.Name
+				}
+			}
+		}
+	}
+	if list, err := client.BatchV1().CronJobs("").List(ctx, metav1.ListOptions{}); err == nil {
+		for i := range list.Items {
+			c := &list.Items[i]
+			if c.Status.LastSuccessfulTime != nil {
+				o.cronSuccess[c.Namespace+"/"+c.Name] = c.Status.LastSuccessfulTime.Time
+			}
+		}
+	}
+	return o
+}
+
+// superseded reports a failed pod whose Job went on to complete (a later
+// retry passed), or whose CronJob has succeeded since it failed — the run it
+// belonged to is history, not an open issue. Unknown Jobs (deleted, or not
+// listable under this RBAC) are kept.
+func (o *jobOutcomes) superseded(p *corev1.Pod, failedAt time.Time) bool {
+	for _, ref := range p.OwnerReferences {
+		if ref.Kind != "Job" {
+			continue
+		}
+		key := p.Namespace + "/" + ref.Name
+		if o.complete[key] {
+			return true
+		}
+		if cron, ok := o.cronOf[key]; ok {
+			if t, ok := o.cronSuccess[p.Namespace+"/"+cron]; ok && t.After(failedAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func jobComplete(j *batchv1.Job) bool {
+	for _, c := range j.Status.Conditions {
+		if c.Type == batchv1.JobComplete && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // collectNodeIssues returns one issueItem per node whose Ready condition isn't True.
@@ -182,11 +256,28 @@ func failedDetail(p *corev1.Pod) (reason, message string, since time.Time) {
 	if reason == "" {
 		reason = "Failed"
 	}
+	if message == "" {
+		message = exitCodes(p)
+	}
 	since = latestTerminationTime(p)
 	if since.IsZero() {
 		since = p.CreationTimestamp.Time
 	}
 	return reason, message, since
+}
+
+// exitCodes names each container that exited non-zero — the one detail a
+// bare "Error" reason leaves out, and the first thing to check before logs.
+func exitCodes(p *corev1.Pod) string {
+	var parts []string
+	for _, list := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, cs := range list {
+			if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+				parts = append(parts, fmt.Sprintf("container %s exited with code %d", cs.Name, t.ExitCode))
+			}
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // firstTerminationReason returns the reason of the first container found in a

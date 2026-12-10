@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -215,5 +216,48 @@ func TestHandleIssues_ClientForError(t *testing.T) {
 	rec := doRequest(t, s, "GET", "/api/contexts/test/issues", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestHandleIssues_SupersededJobPodsAreDropped(t *testing.T) {
+	failedAt := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	jobPod := func(name, job string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "stage", OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: job}}},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "sync",
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", ExitCode: 3, FinishedAt: metav1.Time{Time: failedAt}}},
+			}}},
+		}
+	}
+	cronJob := func(job string) *batchv1.Job {
+		return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: job, Namespace: "stage", OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: "sync"}}}}
+	}
+	retried := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "migrate", Namespace: "stage"},
+		Status:     batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}},
+	}
+	s := newTestServer(t,
+		jobPod("sync-old-abc", "sync-old"), cronJob("sync-old"),
+		&batchv1.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "sync", Namespace: "stage"},
+			Status:     batchv1.CronJobStatus{LastSuccessfulTime: &metav1.Time{Time: failedAt.Add(time.Hour)}},
+		},
+		jobPod("migrate-x1", "migrate"), retried,
+		jobPod("report-1", "report"),
+		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "report", Namespace: "stage"}},
+	)
+	rec := doRequest(t, s, "GET", "/api/contexts/test/issues", "")
+	var out struct {
+		Failed []issueItem `json:"failed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failed) != 1 || out.Failed[0].Name != "report-1" {
+		t.Fatalf("only the still-failing Job's pod should remain, got %+v", out.Failed)
+	}
+	if out.Failed[0].Message != "container sync exited with code 3" {
+		t.Errorf("message = %q, want the exit code", out.Failed[0].Message)
 	}
 }

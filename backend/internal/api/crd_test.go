@@ -803,16 +803,16 @@ func TestHandleCRDList_ListFails(t *testing.T) {
 func TestHandleCRDManifest_NotFound(t *testing.T) {
 	s := newTestServer(t) // nothing seeded
 	rec := doRequest(t, s, "GET", "/api/contexts/test/crd/example.com/v1/widgets/prod/missing/manifest", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (resource doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (resource doesn't exist)", rec.Code)
 	}
 }
 
 func TestHandleCRDDetail_NotFound(t *testing.T) {
 	s := newTestServer(t) // nothing seeded
 	rec := doRequest(t, s, "GET", "/api/contexts/test/crd/example.com/v1/widgets/prod/missing/detail", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (resource doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (resource doesn't exist)", rec.Code)
 	}
 }
 
@@ -898,8 +898,8 @@ func TestHandleCRDDelete_DryRunAndIgnoreNotFound(t *testing.T) {
 	}
 
 	rec3 := doRequest(t, s, "DELETE", "/api/contexts/test/crd/example.com/v1/widgets/prod/ghost", "")
-	if rec3.Code != http.StatusBadGateway {
-		t.Fatalf("without ignoreNotFound, status = %d, want 502", rec3.Code)
+	if rec3.Code != http.StatusNotFound {
+		t.Fatalf("without ignoreNotFound, status = %d, want 404", rec3.Code)
 	}
 	rec4 := doRequest(t, s, "DELETE", "/api/contexts/test/crd/example.com/v1/widgets/prod/ghost?ignoreNotFound=true", "")
 	if rec4.Code != http.StatusOK {

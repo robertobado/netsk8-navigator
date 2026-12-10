@@ -93,8 +93,8 @@ func eventsPath(args getEventsArgs) (string, error) {
 		}
 		path = contextPath(args.Context, "events/"+url.PathEscape(args.Namespace)+"/"+url.PathEscape(args.Name))
 	} else {
-		if args.Namespace != "" {
-			q.Set("namespace", args.Namespace)
+		if ns := listNamespace(args.Namespace); ns != "" {
+			q.Set("namespace", ns)
 		}
 		path = contextPath(args.Context, "events")
 	}
@@ -163,8 +163,8 @@ func (s *Server) usageResult(ctx context.Context, args getUsageArgs) (*mcp.CallT
 	switch scope {
 	case "pod":
 		path = contextPath(args.Context, "podusage")
-		if args.Namespace != "" {
-			path += "?namespace=" + url.QueryEscape(args.Namespace)
+		if ns := listNamespace(args.Namespace); ns != "" {
+			path += "?namespace=" + url.QueryEscape(ns)
 		}
 	case "node":
 		path = contextPath(args.Context, "nodeusage")

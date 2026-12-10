@@ -151,8 +151,8 @@ func TestHandleScaleResource_InvalidJSON(t *testing.T) {
 func TestHandleScaleResource_ResourceNotFound(t *testing.T) {
 	s := newTestServer(t) // no deployment seeded
 	rec := doRequest(t, s, "PUT", "/api/contexts/test/scale/deployment/prod/web", `{"replicas":5}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (resource doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (resource doesn't exist)", rec.Code)
 	}
 }
 
@@ -174,8 +174,8 @@ func TestHandleScaleResource_UpdateFails(t *testing.T) {
 func TestHandleRestartRollout_ResourceNotFound(t *testing.T) {
 	s := newTestServer(t) // no deployment seeded
 	rec := doRequest(t, s, "POST", "/api/contexts/test/rollout-restart/deployment/prod/web", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (resource doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (resource doesn't exist)", rec.Code)
 	}
 }
 
@@ -415,8 +415,8 @@ func TestHandleDeleteResource_IgnoreNotFound(t *testing.T) {
 	s := newTestServer(t)
 
 	rec := doRequest(t, s, "DELETE", "/api/contexts/test/manifest/deployment/prod/ghost", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("without ignoreNotFound, status = %d, want 502", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("without ignoreNotFound, status = %d, want 404", rec.Code)
 	}
 
 	rec2 := doRequest(t, s, "DELETE", "/api/contexts/test/manifest/deployment/prod/ghost?ignoreNotFound=true", "")

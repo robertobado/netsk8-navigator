@@ -28,7 +28,7 @@ type ctxArgs struct {
 
 type namespaceScopedListArgs struct {
 	Context       string       `json:"context" jsonschema:"kubeconfig context name, from list_contexts"`
-	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit for all namespaces"`
+	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit (or pass \"all\") for all namespaces"`
 	LabelSelector string       `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector, e.g. app=nginx,tier!=frontend; matched server-side"`
 	FieldSelector string       `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector, e.g. status.phase=Running or spec.nodeName=node-1; matched server-side"`
 	Compact       bool         `json:"compact,omitempty" jsonschema:"when true, return only name/namespace/status/ready/restarts/node/age/reason per pod — drops containers, IP, owner refs and finalizers to keep a large list within the token budget"`
@@ -44,7 +44,8 @@ type namespaceScopedListArgs struct {
 // since they don't apply a result filter and each has its own extra knobs.
 type resourceGetArgs struct {
 	Context   string       `json:"context" jsonschema:"kubeconfig context name"`
-	Kind      string       `json:"kind" jsonschema:"manifest kind slug, e.g. pod, deployment, service, configmap, node, namespace, secret"`
+	Kind      string       `json:"kind,omitempty" jsonschema:"kind, e.g. pod, deployment, service, configmap, node, namespace, secret — singular, plural (as list_resources takes it) or kubectl short name all work"`
+	Resource  string       `json:"resource,omitempty" jsonschema:"alias for kind, matching list_resources' argument name"`
 	Namespace string       `json:"namespace,omitempty" jsonschema:"resource namespace; omit for cluster-scoped kinds like node or namespace"`
 	Name      string       `json:"name" jsonschema:"resource name"`
 	Filter    outputFilter `json:"filter,omitempty" jsonschema:"optional server-side filters that shrink the response before it's returned, to save context-window tokens: jq (gojq program), grep / grepV (RE2 line filters), head, tail, maxBytes"`
@@ -58,7 +59,7 @@ type crdListArgs struct {
 	Group         string       `json:"group" jsonschema:"CRD API group, e.g. secrets-store.csi.x-k8s.io — from list_crd_kinds"`
 	Version       string       `json:"version" jsonschema:"CRD API version, e.g. v1 — from list_crd_kinds"`
 	Resource      string       `json:"resource" jsonschema:"CRD plural resource name, e.g. secretproviderclasses — from list_crd_kinds"`
-	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit for all namespaces"`
+	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit (or pass \"all\") for all namespaces"`
 	LabelSelector string       `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector, e.g. app=nginx; matched server-side"`
 	FieldSelector string       `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector; matched server-side"`
 	Limit         int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned; omit for no limit"`
@@ -105,8 +106,8 @@ func contextPath(context, suffix string) string {
 // Empty values are dropped; with none set the path is returned unchanged.
 func withListQuery(path, namespace, labelSelector, fieldSelector string) string {
 	q := url.Values{}
-	if namespace != "" {
-		q.Set("namespace", namespace)
+	if ns := listNamespace(namespace); ns != "" {
+		q.Set("namespace", ns)
 	}
 	if labelSelector != "" {
 		q.Set("labelSelector", labelSelector)
@@ -118,6 +119,40 @@ func withListQuery(path, namespace, labelSelector, fieldSelector string) string 
 		return path
 	}
 	return path + "?" + q.Encode()
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// catalogResource maps what an agent types for list_resources — "deployments",
+// "Deployment", "deploy" — onto the plural catalog key the REST route wants.
+// Unrecognized names pass through for the route's own "unknown resource" error.
+func catalogResource(name string) string {
+	if _, ok := resourceCatalog[name]; ok {
+		return name
+	}
+	if plural, ok := manifestSlugToResource[normalizeKindSlug(name)]; ok {
+		if _, ok := resourceCatalog[plural]; ok {
+			return plural
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// listNamespace maps "all" / "*" (what an agent reaches for after kubectl's
+// -A) to "", the REST routes' all-namespaces; anything else passes through.
+func listNamespace(ns string) string {
+	switch strings.ToLower(strings.TrimSpace(ns)) {
+	case "all", "*", "-a", "--all-namespaces":
+		return ""
+	}
+	return ns
 }
 
 // registerSimpleGetTool registers a read-only tool whose handler is nothing
@@ -152,7 +187,11 @@ func registerResourceGetTool(srv *mcp.Server, s *Server, contexts []string, name
 		if err := s.readBlockedFor(args.Context); err != nil {
 			return nil, nil, err
 		}
-		suffix := fmt.Sprintf("%s/%s/%s/%s", urlSegment, url.PathEscape(normalizeKindSlug(args.Kind)), url.PathEscape(pathNamespace(args.Namespace)), url.PathEscape(args.Name))
+		kind := firstNonEmpty(args.Kind, args.Resource)
+		if kind == "" {
+			return nil, nil, fmt.Errorf("kind is required, e.g. deployment")
+		}
+		suffix := fmt.Sprintf("%s/%s/%s/%s", urlSegment, url.PathEscape(normalizeKindSlug(kind)), url.PathEscape(pathNamespace(args.Namespace)), url.PathEscape(args.Name))
 		status, body := s.callREST(ctx, "GET", contextPath(args.Context, suffix), nil)
 		return finishRead(status, body, args.Filter, yamlResult)
 	})
@@ -184,8 +223,9 @@ func registerCRDGetTool(srv *mcp.Server, s *Server, contexts []string, name, des
 
 type listResourcesArgs struct {
 	Context       string       `json:"context" jsonschema:"kubeconfig context name"`
-	Resource      string       `json:"resource" jsonschema:"plural resource name, e.g. deployments, services, configmaps, jobs, secrets, ingresses"`
-	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit for all namespaces"`
+	Resource      string       `json:"resource,omitempty" jsonschema:"plural resource name, e.g. deployments, services, configmaps, jobs, secrets, ingresses — a kind (Deployment) or kubectl short name (deploy) works too"`
+	Kind          string       `json:"kind,omitempty" jsonschema:"alias for resource, matching get_manifest / get_resource_detail's argument name"`
+	Namespace     string       `json:"namespace,omitempty" jsonschema:"optional namespace filter; omit (or pass \"all\") for all namespaces"`
 	LabelSelector string       `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector, e.g. app=nginx,tier!=frontend; matched server-side"`
 	FieldSelector string       `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector, e.g. metadata.name=my-cm; matched server-side"`
 	Limit         int          `json:"limit,omitempty" jsonschema:"optional cap on the number of items returned; omit for no limit"`
@@ -251,7 +291,11 @@ func registerListResourcesTool(srv *mcp.Server, s *Server, contexts []string) {
 		if err := s.readBlockedFor(args.Context); err != nil {
 			return nil, nil, err
 		}
-		path := withListQuery(contextPath(args.Context, "resources/"+url.PathEscape(args.Resource)), args.Namespace, args.LabelSelector, args.FieldSelector)
+		resource := firstNonEmpty(args.Resource, args.Kind)
+		if resource == "" {
+			return nil, nil, fmt.Errorf("resource is required, e.g. deployments")
+		}
+		path := withListQuery(contextPath(args.Context, "resources/"+url.PathEscape(catalogResource(resource))), args.Namespace, args.LabelSelector, args.FieldSelector)
 		status, body := s.callREST(ctx, "GET", path, nil)
 		if status < 200 || status >= 300 {
 			return toolResult(status, body)
@@ -490,20 +534,23 @@ func shapeIssues(body []byte, limit int, since string) []byte {
 
 	summary := summarizeIssues(parsed.Pending, parsed.Failed, parsed.NodesNotReady)
 
-	out := map[string]any{
-		"pending":       parsed.Pending,
-		"failed":        parsed.Failed,
-		"nodesNotReady": parsed.NodesNotReady,
-		"summary":       summary,
-	}
+	// summary leads: a reader (or a naive `grep failed`) sees the totals by
+	// cause before the per-section lists, most of which are usually empty.
+	out := struct {
+		Summary            []issueSummaryEntry `json:"summary"`
+		Pending            []issueItemShape    `json:"pending"`
+		Failed             []issueItemShape    `json:"failed"`
+		NodesNotReady      []issueItemShape    `json:"nodesNotReady"`
+		PendingTotal       *int                `json:"pendingTotal,omitempty"`
+		FailedTotal        *int                `json:"failedTotal,omitempty"`
+		NodesNotReadyTotal *int                `json:"nodesNotReadyTotal,omitempty"`
+	}{Summary: summary, Pending: parsed.Pending, Failed: parsed.Failed, NodesNotReady: parsed.NodesNotReady}
 	if limit > 0 || since != "" {
 		pendingTotal, failedTotal, nodesTotal := len(parsed.Pending), len(parsed.Failed), len(parsed.NodesNotReady)
-		out["pending"] = truncateIssues(parsed.Pending, limit, since)
-		out["failed"] = truncateIssues(parsed.Failed, limit, since)
-		out["nodesNotReady"] = truncateIssues(parsed.NodesNotReady, limit, since)
-		out["pendingTotal"] = pendingTotal
-		out["failedTotal"] = failedTotal
-		out["nodesNotReadyTotal"] = nodesTotal
+		out.Pending = truncateIssues(parsed.Pending, limit, since)
+		out.Failed = truncateIssues(parsed.Failed, limit, since)
+		out.NodesNotReady = truncateIssues(parsed.NodesNotReady, limit, since)
+		out.PendingTotal, out.FailedTotal, out.NodesNotReadyTotal = &pendingTotal, &failedTotal, &nodesTotal
 	}
 	marshaled, err := json.Marshal(out)
 	if err != nil {

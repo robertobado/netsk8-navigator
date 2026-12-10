@@ -37,8 +37,8 @@ func TestHandlePodPending(t *testing.T) {
 func TestHandlePodPending_NotFound(t *testing.T) {
 	s := newTestServer(t)
 	rec := doRequest(t, s, "GET", "/api/contexts/test/pods/prod/missing/pending", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", rec.Code)
 	}
 }
 

@@ -77,8 +77,8 @@ func TestHandleCordonNode_Uncordon(t *testing.T) {
 func TestHandleCordonNode_UnknownNode(t *testing.T) {
 	s := newTestServer(t)
 	rec := doRequest(t, s, "POST", "/api/contexts/test/cordon/missing", `{"cordon":true}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (node not found)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (node not found)", rec.Code)
 	}
 }
 
