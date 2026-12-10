@@ -130,8 +130,8 @@ func TestHandleRolloutUndo_RejectsNonDeploymentKind(t *testing.T) {
 func TestHandleRolloutHistory_DeploymentNotFound(t *testing.T) {
 	s := newTestServer(t) // no deployment seeded
 	rec := doRequest(t, s, "GET", "/api/contexts/test/rollout-history/deployment/prod/web", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (deployment doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (deployment doesn't exist)", rec.Code)
 	}
 }
 
@@ -175,8 +175,8 @@ func TestHandleRolloutUndo_InvalidJSON(t *testing.T) {
 func TestHandleRolloutUndo_DeploymentNotFound(t *testing.T) {
 	s := newTestServer(t) // no deployment seeded
 	rec := doRequest(t, s, "POST", "/api/contexts/test/rollout-undo/deployment/prod/web", `{"toRevision":1}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502 (deployment doesn't exist)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (deployment doesn't exist)", rec.Code)
 	}
 }
 

@@ -234,8 +234,8 @@ func TestHandleUsage_UpstreamError(t *testing.T) {
 	rt := metricsRoundTripper{responses: map[string]string{metricsAPIPath: "{}"}}
 	s := newTestServerWithMetrics(t, rt, testNode)
 	rec := doRequest(t, s, "GET", "/api/contexts/test/usage/node?name=node-1", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404, body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -252,8 +252,8 @@ func TestHandlePodsUsage_UpstreamError(t *testing.T) {
 	rt := metricsRoundTripper{responses: map[string]string{metricsAPIPath: "{}"}} // /pods left unmapped -> 404
 	s := newTestServerWithMetrics(t, rt, testPod)
 	rec := doRequest(t, s, "GET", "/api/contexts/test/podusage", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404, body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -270,8 +270,8 @@ func TestHandleNodesUsage_UpstreamError(t *testing.T) {
 	rt := metricsRoundTripper{responses: map[string]string{metricsAPIPath: "{}"}} // /nodes left unmapped -> 404
 	s := newTestServerWithMetrics(t, rt, testNode)
 	rec := doRequest(t, s, "GET", "/api/contexts/test/nodeusage", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404, body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -300,8 +300,8 @@ func TestHandleDeploymentsUsage_UpstreamError(t *testing.T) {
 	rt := metricsRoundTripper{responses: map[string]string{metricsAPIPath: "{}"}} // /pods left unmapped -> 404
 	s := newTestServerWithMetrics(t, rt, testPod)
 	rec := doRequest(t, s, "GET", "/api/contexts/test/deploymentusage", "")
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404, body=%s", rec.Code, rec.Body.String())
 	}
 }
 

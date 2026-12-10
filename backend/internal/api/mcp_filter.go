@@ -25,8 +25,8 @@ import (
 // context), then grepV, then count, then head, then tail, then maxLineLength,
 // then maxBytes.
 type outputFilter struct {
-	Jq            string `json:"jq,omitempty" jsonschema:"jq program (github.com/itchyny/gojq syntax) run over the result server-side. list_resources, list_pods and list_crd_resources return a bare JSON array by default, so index straight into it, e.g. '.[] | {name, phase: .status}' or 'length' for a count — only with limit or since set does the result become an object, {items, total, returned}. get_usage is always that {items, ...} shape; get_issues is {pending, failed, nodesNotReady, summary}, each a plain array. A JSON result is filtered as-is; a YAML manifest result is parsed to JSON, filtered, then re-emitted as YAML. Multiple outputs come back newline-delimited, like jq -c."`
-	Grep          string `json:"grep,omitempty" jsonschema:"keep only result lines matching this RE2 regular expression, e.g. 'error|failed' (applied after jq)"`
+	Jq            string `json:"jq,omitempty" jsonschema:"jq program (github.com/itchyny/gojq syntax) run over the result server-side. list_resources, list_pods and list_crd_resources return a bare JSON array of summary rows, so '.[] | {name, status}' or 'length' work — and '.items[]' is accepted there too. get_usage is {items, ...}; get_issues is {pending, failed, nodesNotReady, summary}; get_manifest / get_crd_manifest are the full object (.spec, .status, ...). A YAML manifest is parsed to JSON, filtered, then re-emitted as YAML. Multiple outputs come back one per line, like jq -c; add raw for jq -r. A runtime jq error names the input's top-level keys."`
+	Grep          string `json:"grep,omitempty" jsonschema:"keep only result lines matching this RE2 regular expression, e.g. 'error|failed' (applied after jq). Without jq a list result is split one item per line first, so grep / grepV / head / tail / count act per item"`
 	GrepV         string `json:"grepV,omitempty" jsonschema:"drop result lines matching this RE2 regular expression (applied after grep)"`
 	IgnoreCase    bool   `json:"ignoreCase,omitempty" jsonschema:"make grep and grepV case-insensitive, like grep -i"`
 	Context       int    `json:"context,omitempty" jsonschema:"with grep: also keep N lines before and after every match, like grep -C N; a -- line separates groups that aren't adjacent"`
@@ -34,44 +34,47 @@ type outputFilter struct {
 	Head          int    `json:"head,omitempty" jsonschema:"keep only the first N lines of the result"`
 	Tail          int    `json:"tail,omitempty" jsonschema:"keep only the last N lines of the result (applied after head if both are set)"`
 	MaxLineLength int    `json:"maxLineLength,omitempty" jsonschema:"cut every line to this many characters and append …, like cut -c1-N; tames very long log or JSON lines"`
-	MaxBytes      int    `json:"maxBytes,omitempty" jsonschema:"hard cap on the returned size; the result is cut at a line boundary near this many bytes and a truncation marker is appended"`
+	MaxBytes      int    `json:"maxBytes,omitempty" jsonschema:"cap on the returned size; the result is cut at a line boundary near this many bytes and a truncation marker is appended. Defaults to 200000"`
+	Raw           bool   `json:"raw,omitempty" jsonschema:"with jq: emit string outputs without JSON quoting, like jq -r — for @tsv / @csv rows or plain names"`
 }
 
-func (f outputFilter) isZero() bool {
-	return f == outputFilter{}
-}
+// defaultMaxBytes caps every read result the caller didn't cap itself: ~50k
+// tokens, past which a response hurts an agent more than it helps (a single
+// Argo CD Application manifest came back at 347 KB on one line).
+const defaultMaxBytes = 200_000
 
 // apply runs the filter pipeline over a successful tool result. isYAML says
 // whether body is a YAML document (get_manifest / get_crd_manifest) rather
 // than JSON — it only changes how the jq step reads and re-emits. An empty
-// filter returns body untouched.
+// filter returns body untouched unless it's over defaultMaxBytes.
 func (f outputFilter) apply(body []byte, isYAML bool) ([]byte, error) {
-	if f.isZero() {
-		return body, nil
-	}
 	out := body
 	var err error
 	if f.Jq != "" {
-		if out, err = applyJq(out, f.Jq, isYAML); err != nil {
+		if out, err = applyJq(out, f.Jq, isYAML, f.Raw); err != nil {
 			return nil, err
 		}
 	}
 	if f.hasLineSteps() {
+		if f.Jq == "" && !isYAML {
+			out = oneItemPerLine(out)
+		}
 		if out, err = applyLineFilters(out, f); err != nil {
 			return nil, err
 		}
 	}
-	if f.MaxBytes > 0 {
-		out = capBytes(out, f.MaxBytes)
+	limit := f.MaxBytes
+	if limit <= 0 {
+		limit = defaultMaxBytes
 	}
-	return out, nil
+	return capBytes(out, limit), nil
 }
 
 // applyJq compiles and runs program over body. For a YAML body it converts
 // to JSON first and re-emits each jq output as a YAML document (joined by
 // "---"); for a JSON body it emits each output as one compact JSON line,
 // matching `jq -c`.
-func applyJq(body []byte, program string, isYAML bool) ([]byte, error) {
+func applyJq(body []byte, program string, isYAML, raw bool) ([]byte, error) {
 	q, err := gojq.Parse(program)
 	if err != nil {
 		return nil, fmt.Errorf("invalid jq program: %w", err)
@@ -92,19 +95,46 @@ func applyJq(body []byte, program string, isYAML bool) ([]byte, error) {
 		return nil, fmt.Errorf("the result is not JSON, so jq cannot be applied to it: %w", err)
 	}
 
+	outs, err := runJq(code, input, isYAML, raw)
+	if err != nil {
+		// Agents write `.items[]` by reflex (kubectl get -o json's shape), but
+		// a list tool's default result is a bare array. Rather than fail, give
+		// such a program the {items: [...]} view it expects.
+		if arr, ok := input.([]any); ok && strings.Contains(program, ".items") {
+			wrapped := map[string]any{"items": arr, "total": len(arr), "returned": len(arr)}
+			if retry, rerr := runJq(code, wrapped, isYAML, raw); rerr == nil {
+				outs, err = retry, nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("jq: %w (the jq input is %s)", err, describeJSONShape(input))
+	}
+	sep := []byte("\n")
+	if isYAML {
+		sep = []byte("---\n")
+	}
+	return bytes.Join(outs, sep), nil
+}
+
+func runJq(code *gojq.Code, input any, isYAML, raw bool) ([][]byte, error) {
 	var outs [][]byte
 	iter := code.Run(input)
 	for {
 		v, ok := iter.Next()
 		if !ok {
-			break
+			return outs, nil
 		}
 		if e, ok := v.(error); ok {
 			var halt *gojq.HaltError
 			if errors.As(e, &halt) {
-				break
+				return outs, nil
 			}
-			return nil, fmt.Errorf("jq: %w", e)
+			return nil, e
+		}
+		if str, ok := v.(string); ok && raw {
+			outs = append(outs, []byte(str))
+			continue
 		}
 		enc, err := encodeJqOutput(v, isYAML)
 		if err != nil {
@@ -112,11 +142,34 @@ func applyJq(body []byte, program string, isYAML bool) ([]byte, error) {
 		}
 		outs = append(outs, enc)
 	}
-	sep := []byte("\n")
-	if isYAML {
-		sep = []byte("---\n")
+}
+
+// describeJSONShape names the top-level shape of a jq input — so an error
+// like "cannot iterate over: null" says what was there to iterate instead.
+func describeJSONShape(v any) string {
+	switch t := v.(type) {
+	case []any:
+		s := fmt.Sprintf("an array of %d items", len(t))
+		if len(t) > 0 {
+			if m, ok := t[0].(map[string]any); ok {
+				s += ", each an object with keys " + keyList(m)
+			}
+		}
+		return s
+	case map[string]any:
+		return "an object with keys " + keyList(t)
+	case nil:
+		return "null"
 	}
-	return bytes.Join(outs, sep), nil
+	return fmt.Sprintf("a %T", v)
+}
+
+func keyList(m map[string]any) string {
+	keys := sortedKeys(m)
+	if len(keys) > 25 {
+		keys = append(keys[:25], "…")
+	}
+	return "[" + strings.Join(keys, ", ") + "]"
 }
 
 func encodeJqOutput(v any, asYAML bool) ([]byte, error) {
@@ -132,6 +185,33 @@ func encodeJqOutput(v any, asYAML bool) ([]byte, error) {
 		return nil, fmt.Errorf("re-encoding a jq output as JSON: %w", err)
 	}
 	return out, nil
+}
+
+// oneItemPerLine rewrites a JSON list result — a bare array, or an object
+// carrying an "items" array — as one compact item per line, like jq -c '.[]'.
+// The REST views are single-line JSON, so without this the line steps see one
+// giant line: a grep keeps the whole list whenever any item matches, and
+// head/tail/count are meaningless. Anything else (a single object, log text)
+// comes back unchanged.
+func oneItemPerLine(body []byte) []byte {
+	var items []json.RawMessage
+	if err := json.Unmarshal(body, &items); err != nil {
+		var wrapped struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(body, &wrapped); err != nil || wrapped.Items == nil {
+			return body
+		}
+		items = wrapped.Items
+	}
+	var buf bytes.Buffer
+	for _, it := range items {
+		if err := json.Compact(&buf, it); err != nil {
+			return body
+		}
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes()
 }
 
 // hasLineSteps reports whether any of the line-oriented steps is requested.

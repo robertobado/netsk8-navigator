@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -160,6 +161,24 @@ type crdItem struct {
 	Age       string `json:"age"`
 	Hosts     string `json:"hosts"`
 	Refs      string `json:"refs"`
+	// Status is a one-word health summary (see crdRowStatus), so listing an
+	// operator's objects answers "which are broken?" without a manifest each.
+	Status string `json:"status,omitempty"`
+}
+
+// withGVRHint annotates the API server's bare "the server could not find the
+// requested resource" — a NotFound for the group/version/resource itself, not
+// for a named object (that one carries the name in its details) — with where
+// the valid triples come from. %w keeps the status for writeError's mapping.
+func withGVRHint(err error) error {
+	var st apierrors.APIStatus
+	if !apierrors.IsNotFound(err) || !errors.As(err, &st) {
+		return err
+	}
+	if det := st.Status().Details; det != nil && det.Name != "" {
+		return err
+	}
+	return fmt.Errorf("%w (no such group/version/resource on this cluster — take the exact triple from list_crd_kinds)", err)
 }
 
 func (s *Server) dynFor(ctx string) (dynamic.Interface, error) {
@@ -180,7 +199,7 @@ func (s *Server) handleCRDList(w http.ResponseWriter, r *http.Request) {
 	ns := r.URL.Query().Get("namespace")
 	list, err := dyn.Resource(gvr).Namespace(ns).List(ctx, listOptionsFromQuery(r))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
+		writeError(w, http.StatusBadGateway, withGVRHint(err))
 		return
 	}
 	out := make([]crdItem, 0, len(list.Items))
@@ -192,6 +211,7 @@ func (s *Server) handleCRDList(w http.ResponseWriter, r *http.Request) {
 			Age:       age(it.GetCreationTimestamp()),
 			Hosts:     strings.Join(extractHosts(it.Object), ", "),
 			Refs:      strings.Join(extractRefs(it.Object), ", "),
+			Status:    crdRowStatus(it),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -215,7 +235,7 @@ func (s *Server) handleCRDManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, r.PathValue("name"), metav1.GetOptions{})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
+		writeError(w, http.StatusBadGateway, withGVRHint(err))
 		return
 	}
 	unstructured.RemoveNestedField(obj.Object, "metadata", "managedFields")
@@ -348,7 +368,7 @@ func (s *Server) handleCRDDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, r.PathValue("name"), metav1.GetOptions{})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
+		writeError(w, http.StatusBadGateway, withGVRHint(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, crdDetail(obj))
@@ -367,8 +387,97 @@ func crdDetail(u *unstructured.Unstructured) *resourceDetail {
 	default:
 		genericSpecSection(d, u.Object)
 	}
+	crdStatusChips(d, u)
 	crdConditions(d, u.Object)
 	return d
+}
+
+// crdStatusChips surfaces the status fields most operators share — phase,
+// state, reason, message — plus Argo CD Application's sync/health/revision,
+// so the summary answers "is it healthy?" without pulling the full manifest.
+func crdStatusChips(d *resourceDetail, u *unstructured.Unstructured) {
+	obj := u.Object
+	if u.GetKind() == "Application" && strings.HasPrefix(u.GetAPIVersion(), "argoproj.io/") {
+		argoAppChips(d, obj)
+	}
+	for _, f := range []struct{ field, label string }{{"phase", "Phase"}, {"state", "State"}, {"reason", "Reason"}} {
+		if v, ok, _ := unstructured.NestedString(obj, "status", f.field); ok && v != "" {
+			d.Status = append(d.Status, chip{Label: f.label, Value: v, Tone: crdValueTone(v)})
+		}
+	}
+	if msg, ok, _ := unstructured.NestedString(obj, "status", "message"); ok && msg != "" {
+		d.Sections = append(d.Sections, section{Title: "Status", Items: []kv{{Label: "Message", Value: msg}}})
+	}
+}
+
+// crdRowStatus condenses an object's status for a list row: Argo CD's
+// sync/health, else status.phase or status.state, else the Ready condition.
+func crdRowStatus(u *unstructured.Unstructured) string {
+	obj := u.Object
+	if u.GetKind() == "Application" && strings.HasPrefix(u.GetAPIVersion(), "argoproj.io/") {
+		sync, _, _ := unstructured.NestedString(obj, "status", "sync", "status")
+		health, _, _ := unstructured.NestedString(obj, "status", "health", "status")
+		if sync != "" || health != "" {
+			return strings.Trim(sync+"/"+health, "/")
+		}
+	}
+	for _, f := range []string{"phase", "state"} {
+		if v, ok, _ := unstructured.NestedString(obj, "status", f); ok && v != "" {
+			return v
+		}
+	}
+	for _, c := range nestedRefs(obj, "status", "conditions") {
+		if c["type"] != "Ready" {
+			continue
+		}
+		if c["status"] == "True" {
+			return "Ready"
+		}
+		if reason, _ := c["reason"].(string); reason != "" {
+			return "NotReady: " + reason
+		}
+		return "NotReady"
+	}
+	return ""
+}
+
+func argoAppChips(d *resourceDetail, obj map[string]any) {
+	if v, ok, _ := unstructured.NestedString(obj, "status", "sync", "status"); ok && v != "" {
+		d.Status = append(d.Status, chip{Label: "Sync", Value: v, Tone: crdValueTone(v)})
+	}
+	if v, ok, _ := unstructured.NestedString(obj, "status", "health", "status"); ok && v != "" {
+		d.Status = append(d.Status, chip{Label: "Health", Value: v, Tone: crdValueTone(v)})
+	}
+	if v, ok, _ := unstructured.NestedString(obj, "status", "sync", "revision"); ok && v != "" {
+		d.Status = append(d.Status, chip{Label: "Revision", Value: shortRevision(v), Tone: "muted"})
+	}
+	if v, ok, _ := unstructured.NestedString(obj, "status", "operationState", "phase"); ok && v != "" {
+		d.Status = append(d.Status, chip{Label: "Last operation", Value: v, Tone: crdValueTone(v)})
+	}
+	if msg, ok, _ := unstructured.NestedString(obj, "status", "health", "message"); ok && msg != "" {
+		d.Sections = append(d.Sections, section{Title: "Health", Items: []kv{{Label: "Message", Value: msg}}})
+	}
+}
+
+// shortRevision trims a git SHA to the 7 characters Argo's own UI shows;
+// anything that isn't a 40-char SHA (a Helm chart version, a tag) is kept.
+func shortRevision(rev string) string {
+	if len(rev) == 40 {
+		return rev[:7]
+	}
+	return rev
+}
+
+func crdValueTone(v string) string {
+	switch v {
+	case "Running", "Ready", "Succeeded", "Healthy", "Synced", "Active", "Available", "Bound", "Completed", "Deployed", "True":
+		return "ok"
+	case "Pending", "Progressing", "OutOfSync", "Suspended", "Unknown", "Provisioning", "Updating":
+		return "warn"
+	case "Failed", "Error", "Degraded", "Missing", "False":
+		return "err"
+	}
+	return "muted"
 }
 
 // routeCRDDetail renders Gateway API *Route resources: hostnames, parent gateways, rules.

@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -303,17 +305,44 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(list.Items))
 	for i := range list.Items {
 		n := &list.Items[i]
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"name":    n.Name,
 			"ready":   nodeReady(n),
 			"roles":   nodeRoles(n),
 			"version": n.Status.NodeInfo.KubeletVersion,
 			"cpu":     n.Status.Capacity.Cpu().String(),
 			"memory":  n.Status.Capacity.Memory().String(),
+			"osImage": n.Status.NodeInfo.OSImage,
 			"age":     age(n.CreationTimestamp),
-		})
+		}
+		for field, labels := range nodePlacementLabels {
+			if v := firstLabel(n.Labels, labels...); v != "" {
+				row[field] = v
+			}
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// nodePlacementLabels are where a node's cloud placement lives, per field:
+// the well-known label first, then each provider's or autoscaler's own — what
+// an agent otherwise has to fall back to `kubectl get nodes -L ...` for.
+var nodePlacementLabels = map[string][]string{
+	"instanceType": {"node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type"},
+	"zone":         {"topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone"},
+	"nodePool":     {"eks.amazonaws.com/nodegroup", "karpenter.sh/nodepool", "cloud.google.com/gke-nodepool", "kubernetes.azure.com/agentpool", "alpha.eksctl.io/nodegroup-name"},
+	"capacityType": {"karpenter.sh/capacity-type", "eks.amazonaws.com/capacityType", "cloud.google.com/gke-spot", "kubernetes.azure.com/scalesetpriority"},
+	"imageId":      {"eks.amazonaws.com/nodegroup-image", "karpenter.k8s.aws/instance-ami-id"},
+}
+
+func firstLabel(labels map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if v := labels[k]; v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (s *Server) handlePods(w http.ResponseWriter, r *http.Request) {
@@ -416,8 +445,29 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError answers err with status — except that 502, every handler's
+// answer for a failed client-go call, is narrowed to the API server's own code
+// when err is a Kubernetes status the caller can act on: an RBAC denial is a
+// 403, a missing object or resource a 404, not a gateway failure. 401 and 5xx
+// stay 502: the kubeconfig credential or the cluster itself is what failed.
 func writeError(w http.ResponseWriter, status int, err error) {
+	if status == http.StatusBadGateway {
+		status = upstreamStatus(err, status)
+	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func upstreamStatus(err error, fallback int) int {
+	var st apierrors.APIStatus
+	if !errors.As(err, &st) {
+		return fallback
+	}
+	switch code := int(st.Status().Code); code {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
+		http.StatusGone, http.StatusUnprocessableEntity:
+		return code
+	}
+	return fallback
 }
 
 func age(t metav1.Time) string {
