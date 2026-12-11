@@ -132,8 +132,11 @@ func setIfEmpty(dst *string, v string) {
 
 // deriveAliases gives each context a short name an agent can type instead
 // of an ARN: the cloud's cluster name, qualified with the region when two
-// contexts share it. A context whose name is already that short gets none,
-// and an alias that would collide with another context's name, or that
+// contexts share it. Only contexts still named the way the cloud CLI wrote
+// them (an EKS ARN, gke_PROJECT_LOCATION_NAME) get one: a context someone
+// already renamed — say flex-prod-green-readonly, pointing at the same
+// cluster as the ARN-named admin context — needs none and doesn't compete
+// for it. An alias that would collide with another context's name, or that
 // still repeats after qualifying, is dropped rather than made ambiguous.
 func deriveAliases(infos []ContextInfo) {
 	names := make(map[string]bool, len(infos))
@@ -141,7 +144,7 @@ func deriveAliases(infos []ContextInfo) {
 		names[c.Name] = true
 	}
 	candidate := func(c ContextInfo, qualify bool) string {
-		if c.ClusterName == "" {
+		if c.ClusterName == "" || !cloudGeneratedName(c.Name) {
 			return ""
 		}
 		if qualify && c.Region != "" {
@@ -167,4 +170,12 @@ func deriveAliases(infos []ContextInfo) {
 		}
 		infos[i].Alias = a
 	}
+}
+
+// cloudGeneratedName reports whether a context name is the long form
+// `aws eks update-kubeconfig`, eksctl (user@cluster.region.eksctl.io) or
+// `gcloud container clusters get-credentials` writes, which is what an
+// alias is for.
+func cloudGeneratedName(name string) bool {
+	return eksARNRE.MatchString(name) || gkeContextRE.MatchString(name) || strings.HasSuffix(name, ".eksctl.io")
 }

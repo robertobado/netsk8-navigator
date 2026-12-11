@@ -391,8 +391,12 @@ round-tripping through a failed API call. `list_contexts` also says what the
 kubeconfig knows about each cloud cluster (provider, AWS account or GCP
 project, region, cluster name, EKS ARN, AWS profile — read locally, never
 by calling the cloud) and gives each a short alias that every tool accepts
-in place of the context name: derived from the cluster name, or set by hand
-in the kubeconfig manager. `get_overview` and `get_issues` take `contexts`
+in place of the context name: derived from the cluster name for contexts
+still named the way the cloud CLI wrote them (EKS ARN, eksctl, `gke_…`), or
+set by hand in the kubeconfig manager. `list_crd_resources` rows carry a
+one-word `status` read from the object's own status (Argo CD sync/health,
+`status.phase`/`state`, the Ready or another well-known condition, else the
+latest condition). `get_overview` and `get_issues` take `contexts`
 to compare up to 10 clusters in one call. `list_pods`, `list_resources`,
 and `get_issues` accept an optional `limit` (and `since` on the two that
 have a meaningful timestamp to filter on) to keep responses small on a

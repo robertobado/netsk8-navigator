@@ -245,6 +245,19 @@ func TestCRDRowStatus(t *testing.T) {
 		{"ready condition", map[string]any{"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
 			"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "False", "reason": "DoesNotExist"}}}}, "NotReady: DoesNotExist"},
 		{"no status", map[string]any{"apiVersion": "x.io/v1", "kind": "Thing"}, ""},
+		{"status.status string", map[string]any{"kind": "Worker", "status": map[string]any{"status": "Deployed"}}, "Deployed"},
+		{"ready bool", map[string]any{"kind": "Worker", "status": map[string]any{"ready": false}}, "NotReady"},
+		{"available condition, no ready", map[string]any{"kind": "Worker", "status": map[string]any{"conditions": []any{
+			map[string]any{"type": "Progressing", "status": "True"},
+			map[string]any{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable"}}}}, "NotAvailable: MinimumReplicasUnavailable"},
+		{"crossplane ready wins over synced", map[string]any{"kind": "Bucket", "status": map[string]any{"conditions": []any{
+			map[string]any{"type": "Synced", "status": "True"},
+			map[string]any{"type": "Ready", "status": "True"}}}}, "Ready"},
+		{"unknown types: latest transition", map[string]any{"kind": "Worker", "status": map[string]any{"conditions": []any{
+			map[string]any{"type": "RouteBound", "status": "True", "lastTransitionTime": "2026-12-01T00:00:00Z"},
+			map[string]any{"type": "ScriptUploaded", "status": "False", "reason": "AuthError", "lastTransitionTime": "2026-12-09T00:00:00Z"}}}}, "NotScriptUploaded: AuthError"},
+		{"ready unknown", map[string]any{"kind": "Worker", "status": map[string]any{"conditions": []any{
+			map[string]any{"type": "Ready", "status": "Unknown"}}}}, "ReadyUnknown"},
 	}
 	for _, c := range cases {
 		if got := crdRowStatus(&unstructured.Unstructured{Object: c.obj}); got != c.want {

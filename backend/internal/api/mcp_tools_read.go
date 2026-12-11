@@ -317,7 +317,7 @@ func registerListResourcesTool(srv *mcp.Server, s *Server, contexts []string) {
 func registerListCRDResourcesTool(srv *mcp.Server, s *Server, contexts []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_crd_resources",
-		Description: "List instances of a CRD kind (group/version/resource from list_crd_kinds). Narrow the response with namespace, labelSelector and/or fieldSelector (matched server-side), and limit.",
+		Description: "List instances of a CRD kind (group/version/resource from list_crd_kinds) — like kubectl get, for CRDs. Each row is {name, namespace, age, hosts, refs, status}, where status condenses the object's own status (Argo CD sync/health, status.phase/state, the Ready or another condition). Narrow the response with namespace (\"all\" or omitted for every namespace), labelSelector and/or fieldSelector (matched server-side), and limit; add fields to pull extra jq paths from each full object, and filter (jq/grep, raw for jq -r) to shape the result.",
 		Annotations: readOnly(),
 		InputSchema: contextInputSchema[crdListArgs](contexts),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args crdListArgs) (*mcp.CallToolResult, any, error) {

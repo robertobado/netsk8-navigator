@@ -419,7 +419,10 @@ func crdStatusChips(d *resourceDetail, u *unstructured.Unstructured) {
 }
 
 // crdRowStatus condenses an object's status for a list row: Argo CD's
-// sync/health, else status.phase or status.state, else the Ready condition.
+// sync/health; else a string status.phase / state / status / health; else
+// the Ready condition, then another well-known one (Available, Synced, ...),
+// then the most recently changed condition of any type; else status.ready.
+// An object with no status at all is "" — the operator hasn't reported yet.
 func crdRowStatus(u *unstructured.Unstructured) string {
 	obj := u.Object
 	if u.GetKind() == "Application" && strings.HasPrefix(u.GetAPIVersion(), "argoproj.io/") {
@@ -429,24 +432,65 @@ func crdRowStatus(u *unstructured.Unstructured) string {
 			return strings.Trim(sync+"/"+health, "/")
 		}
 	}
-	for _, f := range []string{"phase", "state"} {
+	for _, f := range []string{"phase", "state", "status", "health"} {
 		if v, ok, _ := unstructured.NestedString(obj, "status", f); ok && v != "" {
 			return v
 		}
 	}
-	for _, c := range nestedRefs(obj, "status", "conditions") {
-		if c["type"] != "Ready" {
-			continue
-		}
-		if c["status"] == "True" {
+	if s := conditionStatus(nestedRefs(obj, "status", "conditions")); s != "" {
+		return s
+	}
+	if ready, ok, _ := unstructured.NestedBool(obj, "status", "ready"); ok {
+		if ready {
 			return "Ready"
-		}
-		if reason, _ := c["reason"].(string); reason != "" {
-			return "NotReady: " + reason
 		}
 		return "NotReady"
 	}
 	return ""
+}
+
+// rowConditionTypes are tried in order when picking the condition that
+// stands for an object's health; Ready wins whenever it's there.
+var rowConditionTypes = []string{"Ready", "Available", "Healthy", "Synced", "Reconciled", "Succeeded", "Deployed", "Complete"}
+
+// conditionStatus renders one condition as "Type" when True and
+// "NotType: Reason" otherwise. With none of rowConditionTypes present it
+// falls back to the condition with the latest lastTransitionTime.
+func conditionStatus(conds []map[string]any) string {
+	if len(conds) == 0 {
+		return ""
+	}
+	pick := func() map[string]any {
+		for _, t := range rowConditionTypes {
+			for _, c := range conds {
+				if c["type"] == t {
+					return c
+				}
+			}
+		}
+		latest, latestTS := conds[0], ""
+		for _, c := range conds {
+			if ts, _ := c["lastTransitionTime"].(string); ts > latestTS {
+				latest, latestTS = c, ts
+			}
+		}
+		return latest
+	}()
+	typ, _ := pick["type"].(string)
+	if typ == "" {
+		return ""
+	}
+	if pick["status"] == "True" {
+		return typ
+	}
+	out := "Not" + typ
+	if pick["status"] == "Unknown" {
+		out = typ + "Unknown"
+	}
+	if reason, _ := pick["reason"].(string); reason != "" {
+		out += ": " + reason
+	}
+	return out
 }
 
 func argoAppChips(d *resourceDetail, obj map[string]any) {

@@ -55,15 +55,21 @@ func TestContextMeta(t *testing.T) {
 
 func TestDeriveAliases(t *testing.T) {
 	infos := []ContextInfo{
-		{Name: "arn:aws:eks:us-east-1:1:cluster/api", ContextMeta: ContextMeta{ClusterName: "api", Region: "us-east-1"}},
-		{Name: "arn:aws:eks:eu-west-1:1:cluster/api", ContextMeta: ContextMeta{ClusterName: "api", Region: "eu-west-1"}},
-		{Name: "arn:aws:eks:us-east-1:1:cluster/billing", ContextMeta: ContextMeta{ClusterName: "billing", Region: "us-east-1"}},
-		{Name: "payments", ContextMeta: ContextMeta{ClusterName: "payments"}},                             // already short
-		{Name: "arn:aws:eks:us-east-1:1:cluster/cosmos", ContextMeta: ContextMeta{ClusterName: "cosmos"}}, // another context's name
+		{Name: "arn:aws:eks:us-east-1:111111111111:cluster/api", ContextMeta: ContextMeta{ClusterName: "api", Region: "us-east-1"}},
+		{Name: "arn:aws:eks:eu-west-1:111111111111:cluster/api", ContextMeta: ContextMeta{ClusterName: "api", Region: "eu-west-1"}},
+		{Name: "arn:aws:eks:us-east-1:111111111111:cluster/billing", ContextMeta: ContextMeta{ClusterName: "billing", Region: "us-east-1"}},
+		{Name: "payments", ContextMeta: ContextMeta{ClusterName: "payments"}},                                        // already short
+		{Name: "arn:aws:eks:us-east-1:111111111111:cluster/cosmos", ContextMeta: ContextMeta{ClusterName: "cosmos"}}, // another context's name
 		{Name: "cosmos"},
+		// A renamed read-only context on the same cluster as the ARN-named
+		// admin one must not take the admin context's alias away.
+		{Name: "arn:aws:eks:us-east-1:222222222222:cluster/prod-green", ContextMeta: ContextMeta{ClusterName: "prod-green", Region: "us-east-1"}},
+		{Name: "prod-green-readonly", ContextMeta: ContextMeta{ClusterName: "prod-green", Region: "us-east-1"}},
+		{Name: "me@dev.eu-west-1.eksctl.io", ContextMeta: ContextMeta{ClusterName: "dev", Region: "eu-west-1"}},
+		{Name: "gke_proj_us-central1_web", ContextMeta: ContextMeta{ClusterName: "web", Region: "us-central1"}},
 	}
 	deriveAliases(infos)
-	want := []string{"api-us-east-1", "api-eu-west-1", "billing", "", "", ""}
+	want := []string{"api-us-east-1", "api-eu-west-1", "billing", "", "", "", "prod-green", "", "dev", "web"}
 	for i, w := range want {
 		if infos[i].Alias != w {
 			t.Errorf("%s: alias %q, want %q", infos[i].Name, infos[i].Alias, w)
