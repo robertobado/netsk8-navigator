@@ -9,11 +9,11 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/wailsapp/wails/v2 v2.17.1
 	helm.sh/helm/v3 v3.22.2
-	k8s.io/api v0.37.3
+	k8s.io/api v0.37.4
 	k8s.io/apiextensions-apiserver v0.37.2
 	k8s.io/apimachinery v0.37.4
-	k8s.io/cli-runtime v0.37.3
-	k8s.io/client-go v0.37.3
+	k8s.io/cli-runtime v0.37.4
+	k8s.io/client-go v0.37.4
 	sigs.k8s.io/yaml v1.6.0
 )
 
